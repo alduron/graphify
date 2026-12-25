@@ -9300,6 +9300,30 @@ def extract_powershell_manifest(path: Path) -> dict:
 _RESOLVE_MEMO: dict[Path, Path] = {}
 
 
+def _read_discard(path: Path) -> None:
+    try:
+        with open(path, "rb") as fh:
+            while fh.read(1 << 20):
+                pass
+    except OSError:
+        pass
+
+
+def _prefetch_files(paths: list[Path], workers: int = 16) -> None:
+    """Read every file once on a small thread pool so the OS cache is warm before the serial parse.
+
+    The first open of a fresh file is slow on Windows (scanner, cold metadata) but opens overlap well,
+    so doing them in parallel turns minutes of serial waits into seconds. Reads only; the bytes are
+    dropped, so extraction output cannot change.
+    """
+    if len(paths) < 64:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(_read_discard, paths))
+
+
 def _rp(path: Path) -> Path:
     """Path.resolve() memoized for one extract() run (cleared at its start).
 
@@ -16360,6 +16384,7 @@ def extract(
         root = source_root
     root = root.resolve()
     _RESOLVE_MEMO.clear()
+    _prefetch_files(paths)
 
     effective_root = cache_root or root
     total = len(paths)
