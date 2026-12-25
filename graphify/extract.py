@@ -9298,6 +9298,7 @@ def extract_powershell_manifest(path: Path) -> dict:
 # ── Cross-file import resolution ──────────────────────────────────────────────
 
 _RESOLVE_MEMO: dict[Path, Path] = {}
+_SOURCE_KEY_MEMO: dict[tuple[str, Path], str] = {}
 
 
 def _read_discard(path: Path) -> None:
@@ -9342,11 +9343,17 @@ def _rp(path: Path) -> Path:
 def _source_key(source_file: str, root: Path) -> str:
     if not source_file:
         return ""
+    memo_key = (source_file, root)
+    hit = _SOURCE_KEY_MEMO.get(memo_key)
+    if hit is not None:
+        return hit
     source_path = Path(source_file)
     try:
-        return str(_rp(source_path).relative_to(root))
+        key = str(_rp(source_path).relative_to(root))
     except Exception:
-        return str(source_path)
+        key = str(source_path)
+    _SOURCE_KEY_MEMO[memo_key] = key
+    return key
 
 
 def _node_disambiguation_source_key(node: dict, root: Path) -> str:
@@ -16384,6 +16391,7 @@ def extract(
         root = source_root
     root = root.resolve()
     _RESOLVE_MEMO.clear()
+    _SOURCE_KEY_MEMO.clear()
     _prefetch_files(paths)
 
     effective_root = cache_root or root
