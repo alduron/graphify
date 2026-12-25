@@ -105,7 +105,7 @@ def _body_content(content: bytes) -> bytes:
     return text[closer.start() + 3:].encode()
 
 
-# Stat-based index: maps absolute path → {stamp, hash}, stamp = file_stamp()
+# Stat-based index: maps absolute path -> {stamp, hash}, stamp = file_stamp()
 # (size, mtime, change time, inode). Loaded once per process, flushed via
 # atexit. Skips full file reads when the stamp is unchanged.
 # Correctness risks: `touch` causes a harmless extra re-hash; same-size edits
