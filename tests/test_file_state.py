@@ -257,16 +257,11 @@ def built(tmp_path):
 
 
 @pytest.mark.parametrize("content", ["{torn", "[]", '{"nodes": [{"label": "no id"}]}'])
-def test_update_of_some_files_never_replaces_an_unreadable_graph(built, capsys, content):
+def test_update_of_some_files_builds_an_unreadable_graph_anew(built, content):
     root, out = built
     graph = out / "graphify-out" / "graph.json"
     graph.write_text(content, encoding="utf-8")
-    update = {"no_cluster": True, "out_dir": out, "acquire_lock": False}
-    assert not _rebuild_code(root, changed_paths=[root / "a.py"], **update)
-    assert graph.read_text(encoding="utf-8") == content
-    assert "graph.json cannot be updated in place" in capsys.readouterr().err
-
-    assert _rebuild_code(root, **update), "a full update repairs it"
+    assert _rebuild_code(root, changed_paths=[root / "a.py"], no_cluster=True, out_dir=out, acquire_lock=False)
     sources = {n.get("source_file") for n in json.loads(graph.read_text(encoding="utf-8"))["nodes"]}
     assert sources == {"a.py", "b.py", "c.py"}
 

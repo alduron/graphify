@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from graphify import detect as detect_mod
-from graphify import watch as watch_mod
+from graphify import graph_text
 from graphify.detect import (
     _FastIgnore,
     _is_ignored,
@@ -23,8 +23,6 @@ from graphify.detect import (
 from graphify.watch import (
     _canonical_equal,
     _canonical_graph_for_compare,
-    _json_text,
-    _json_text_fast,
     _rebuild_code,
     _relativize_source_files,
     _resolved_set,
@@ -170,6 +168,14 @@ FIXTURES = [
     {"nodes": [{"id": "x", "t": (1, 2)}]},
     {"nodes": [{1: "int key", "id": "x"}]},
 ]
+
+
+def _json_text(data):
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _json_text_fast(data):
+    return b"".join(graph_text.json_pieces(data)).decode("utf-8")
 
 
 @pytest.mark.parametrize("data", FIXTURES, ids=range(len(FIXTURES)))
@@ -426,23 +432,26 @@ def _nodes_edges(out):
 
 
 def test_update_json_text_always_equals_plain_text(tmp_path, monkeypatch):
-    """Every graph.json the update writes is byte-equal to what the plain encoder would write."""
+    """Every graph.json the update writes is byte-equal to what the plain encoder would write, also where it
+    copies the text of unchanged items."""
     root = _fixture_tree(tmp_path / "proj")
+    name = "Caf" + chr(0xE9)
+    _write(root, "pkg/names.py", f'class {name}:\n    """{name} \\u2192 }}\n    ]"""\n\n    def go(self):\n        return 1\n')
     out = tmp_path / "out"
-    seen = []
-    real_fast = watch_mod._json_text_fast
+    encoded = []
+    real_item = graph_text._item_text
+    monkeypatch.setattr(graph_text, "_item_text", lambda item: encoded.append(1) or real_item(item))
 
-    def checked(data):
-        text = real_fast(data)
-        assert text == _json_text(data)
-        seen.append(len(text))
-        return text
+    def check():
+        text = (out / "graphify-out" / "graph.json").read_bytes().decode("utf-8")
+        assert text == _json_text(json.loads(text))
+        return len(encoded)
 
-    monkeypatch.setattr(watch_mod, "_json_text_fast", checked)
     assert _rebuild_code(root, no_cluster=True, out_dir=out, acquire_lock=False)
+    full = check()
     (root / "pkg" / "b.py").write_text("def helper():\n    return 1\n\n\ndef extra():\n    return 3\n", encoding="utf-8")
     assert _rebuild_code(root, changed_paths=[root / "pkg" / "b.py"], no_cluster=True, out_dir=out, acquire_lock=False)
-    assert len(seen) == 2
+    assert check() - full < full, "unchanged items are copied, not encoded again"
     nodes, _ = _nodes_edges(out)
     assert any("extra" in n for n in nodes)
 

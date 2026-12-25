@@ -316,9 +316,9 @@ def test_extract_updates_raw_call_callers_after_duplicate_id_disambiguation(tmp_
 
 
 def test_extract_rewires_unique_inheritance_stub_to_real_definition(tmp_path):
-    definition = tmp_path / "interfaces.py"
+    definition = tmp_path / "interfaces.cs"
     implementation = tmp_path / "services/BookStore.cs"
-    definition.write_text("class BookStore:\n    pass\n", encoding="utf-8")
+    definition.write_text("class BookStore { }\n", encoding="utf-8")
     implementation.parent.mkdir(parents=True)
     implementation.write_text("class SqliteBookStore : BookStore { }\n", encoding="utf-8")
 
@@ -335,7 +335,7 @@ def test_extract_rewires_unique_inheritance_stub_to_real_definition(tmp_path):
     assert matching
     assert matching[0]["target"] == next(
         node["id"] for node in result["nodes"]
-        if node["label"] == "BookStore" and node.get("source_file") == "interfaces.py"
+        if node["label"] == "BookStore" and node.get("source_file") == "interfaces.cs"
     )
     assert all(
         not (node["label"] == "BookStore" and not node.get("source_file"))

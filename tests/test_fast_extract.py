@@ -9,6 +9,8 @@ import pytest
 from graphify import detect as detect_mod
 from graphify import extract as extract_mod
 from graphify.detect import _is_ignored, detect
+from graphify.py_modules import PyModules
+from graphify.resolve_state import Reads
 
 
 def _reference_is_ignored(path, root, patterns):
@@ -168,7 +170,9 @@ def test_resolve_called_once_per_distinct_path(tmp_path, monkeypatch):
     nodes: list = []
     edges: list = []
     monkeypatch.setattr(Path, "resolve", counting)
-    extract_mod._augment_symbol_resolution_edges(paths, nodes, edges, tmp_path)
+    extract_mod._augment_symbol_resolution_edges(
+        paths, nodes, edges, tmp_path, PyModules([]), Reads(), extract_mod.Surroundings()
+    )
     monkeypatch.undo()
     for p in paths:
         assert seen[str(p)] <= 1, (str(p), seen[str(p)])

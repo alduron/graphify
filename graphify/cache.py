@@ -119,6 +119,7 @@ _stat_index_dirty: bool = False
 # cache key so an extractor change self-invalidates the cache.
 _EXTRACTOR_MODULES = (
     "extract.py", "ids.py", "ruby_resolution.py", "resolver_registry.py", "spans.py",
+    "py_modules.py", "resolve_state.py",
 )
 
 

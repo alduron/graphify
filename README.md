@@ -336,6 +336,7 @@ dist/
 ```
 graphify-out/cost.json        # local only
 graphify-out/manifest_hashes.json   # local only: file stamps of this machine
+graphify-out/resolve_state.json     # local only: without it the next update resolves every file once
 # graphify-out/cache/         # optional: commit for speed, skip to keep repo small
 ```
 
