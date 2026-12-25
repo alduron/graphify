@@ -9301,28 +9301,43 @@ _RESOLVE_MEMO: dict[Path, Path] = {}
 _SOURCE_KEY_MEMO: dict[tuple[str, Path], str] = {}
 
 
-def _read_discard(path: Path) -> None:
+_SOURCE_BYTES: dict[Path, bytes] = {}
+_SOURCE_BYTES_MAX_FILE = 2 << 20
+_SOURCE_BYTES_MAX_TOTAL = 384 << 20
+
+
+def _read_source(path: Path) -> bytes:
+    """The bytes of ``path``: the copy read ahead for this run if there is one, else a fresh read."""
+    hit = _SOURCE_BYTES.get(path)
+    return hit if hit is not None else path.read_bytes()
+
+
+def _read_ahead(path: Path) -> tuple[Path, bytes | None]:
     try:
-        with open(path, "rb") as fh:
-            while fh.read(1 << 20):
-                pass
+        return path, path.read_bytes()
     except OSError:
-        pass
+        return path, None
 
 
 def _prefetch_files(paths: list[Path], workers: int = 16) -> None:
-    """Read every file once on a small thread pool so the OS cache is warm before the serial parse.
+    """Read every file once on a small thread pool, before the serial passes.
 
     The first open of a fresh file is slow on Windows (scanner, cold metadata) but opens overlap well,
-    so doing them in parallel turns minutes of serial waits into seconds. Reads only; the bytes are
-    dropped, so extraction output cannot change.
+    so doing them in parallel turns minutes of serial waits into seconds. Files up to 2 MB are kept
+    (384 MB in all) for the post-parse passes, which would otherwise open every file again one by one;
+    the bytes are identical to a fresh read, so extraction output cannot change. Cleared per run.
     """
+    _SOURCE_BYTES.clear()
     if len(paths) < 64:
         return
     from concurrent.futures import ThreadPoolExecutor
 
+    total = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_read_discard, paths))
+        for path, data in pool.map(_read_ahead, paths):
+            if data is not None and len(data) <= _SOURCE_BYTES_MAX_FILE and total + len(data) <= _SOURCE_BYTES_MAX_TOTAL:
+                _SOURCE_BYTES[path] = data
+                total += len(data)
 
 
 def _rp(path: Path) -> Path:
@@ -9851,7 +9866,7 @@ def _parse_js_tree(path: Path):
             )
             source = masked.encode("utf-8")
         else:
-            source = path.read_bytes()
+            source = _read_source(path)
         use_ts = path.suffix in (".ts", ".tsx") or (
             path.suffix == ".vue" and vue_lang not in ("js", "jsx")
         )
@@ -10390,7 +10405,7 @@ def _parse_python_tree(path: Path):
     try:
         import tree_sitter_python as tspython
         from tree_sitter import Language, Parser
-        source = path.read_bytes()
+        source = _read_source(path)
         parser = Parser(Language(tspython.language()))
         return source, parser.parse(source).root_node
     except Exception:
@@ -10901,7 +10916,7 @@ def _resolve_cross_file_imports(
 
         # Parse imports from this file
         try:
-            source = path.read_bytes()
+            source = _read_source(path)
             tree = parser.parse(source)
         except Exception:
             continue
@@ -11089,7 +11104,7 @@ def _resolve_cross_file_java_imports(
     for path in paths:
         file_nid = _make_id(str(path))
         try:
-            source = path.read_bytes()
+            source = _read_source(path)
             tree = parser.parse(source)
         except Exception:
             continue
@@ -11173,7 +11188,7 @@ def _resolve_java_type_references(
         if not srcs:
             continue
         try:
-            source = path.read_bytes()
+            source = _read_source(path)
             tree = parser.parse(source)
         except Exception:
             continue
@@ -16318,6 +16333,28 @@ _PARALLEL_THRESHOLD = 20
 
 
 def extract(
+    paths: list[Path],
+    cache_root: Path | None = None,
+    *,
+    source_root: Path | None = None,
+    parallel: bool = True,
+    max_workers: int | None = None,
+) -> dict:
+    """Extract AST nodes and edges from a list of code files (see ``_extract_impl``).
+
+    The read-ahead file bytes and resolve memos live exactly as long as this call.
+    """
+    try:
+        return _extract_impl(
+            paths, cache_root, source_root=source_root, parallel=parallel, max_workers=max_workers
+        )
+    finally:
+        _SOURCE_BYTES.clear()
+        _RESOLVE_MEMO.clear()
+        _SOURCE_KEY_MEMO.clear()
+
+
+def _extract_impl(
     paths: list[Path],
     cache_root: Path | None = None,
     *,
