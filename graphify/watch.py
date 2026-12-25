@@ -659,9 +659,18 @@ def _rebuild_code(
             # out_dir, mirroring the graphify_out/manifest_path split the
             # `extract` CLI command uses for --out (#1600-adjacent: never let
             # the out root double as the source-relativization anchor).
+            #
+            # A manifest that cannot be saved does not fail the rebuild: graph.json is right, and an old
+            # manifest only makes the next run look at more files. It is said, though, never swallowed.
             from graphify.detect import save_manifest
             kwargs = {"manifest_path": str(out / "manifest.json")} if out_dir is not None else {}
-            save_manifest(files, kind="ast", root=project_root, **kwargs)
+            try:
+                save_manifest(files, kind="ast", root=project_root, **kwargs)
+            except Exception as exc:
+                print(
+                    f"[graphify watch] WARNING: manifest.json was not saved ({type(exc).__name__}: {exc})",
+                    file=sys.stderr,
+                )
 
         # The word count only feeds the clustered path's report (``detection`` below); the no-cluster write
         # never reads it, so do not read every file in the tree just to count words.
@@ -860,8 +869,16 @@ def _rebuild_code(
                     "input_tokens": 0,
                     "output_tokens": 0,
                 }
-            except Exception:
-                pass  # corrupt graph.json - proceed with AST-only
+            except Exception as exc:
+                if changed_paths is not None:
+                    # Going on would replace the graph of the whole tree with the changed files only.
+                    print(
+                        f"[graphify watch] graph.json cannot be updated in place ({type(exc).__name__}: {exc}); "
+                        "left untouched. Run a full `graphify update`.",
+                        file=sys.stderr,
+                    )
+                    return False
+                # corrupt graph.json - this full rebuild replaces it (AST-only)
 
         touched_ids: set[int] = set()
         _relativize_source_files(result, project_root, touched_ids)
@@ -920,10 +937,7 @@ def _rebuild_code(
                     return False
                 existing_graph.write_text(candidate_graph_text, encoding="utf-8")
 
-            try:
-                _save_ast_manifest(detected["files"])
-            except Exception:
-                pass
+            _save_ast_manifest(detected["files"])
 
             # clear stale needs_update flag if present
             flag = out / "needs_update"
@@ -958,10 +972,7 @@ def _rebuild_code(
             except Exception:
                 same_topology = False
             if same_topology:
-                try:
-                    _save_ast_manifest(detected["files"])
-                except Exception:
-                    pass
+                _save_ast_manifest(detected["files"])
                 flag = out / "needs_update"
                 if flag.exists():
                     flag.unlink()
@@ -1029,10 +1040,7 @@ def _rebuild_code(
             report_path.write_text(report, encoding="utf-8")
             labels_file.write_text(labels_json, encoding="utf-8")
 
-        try:
-            _save_ast_manifest(detected["files"])
-        except Exception:
-            pass
+        _save_ast_manifest(detected["files"])
 
         # to_html raises ValueError for graphs > MAX_NODES_FOR_VIZ (5000).
         # Wrap so core outputs (graph.json + GRAPH_REPORT.md) always land.

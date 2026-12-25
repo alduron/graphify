@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
 
+from graphify.file_state import file_stamp
 from graphify.google_workspace import (
     GOOGLE_WORKSPACE_EXTENSIONS,
     convert_google_workspace_file,
@@ -1525,7 +1526,9 @@ def load_manifest(
         raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     except Exception:
         return {}
-    if root is None or not isinstance(raw, dict):
+    if not isinstance(raw, dict):
+        return {}
+    if root is None:
         return raw
     base = str(Path(root).resolve())
     return {_abs_key_fast(k, base, root): v for k, v in raw.items()}
@@ -1558,64 +1561,85 @@ def _rel_key_fast(key: str, base: str, root: Path) -> str:
 
 
 _HASH_CACHE_NAME = "manifest_hashes.json"
-_HASH_CACHE_VERSION = 1
-#: An MD5 recorded less than this long after the file's last write is not trusted (the same reasoning as
-#: git's "racy" index entries: a write in the same timestamp tick would leave mtime and size unchanged).
+_HASH_CACHE_VERSION = 2
+#: An MD5 recorded less than this long after the file's last change is not trusted (the same reasoning as
+#: git's "racy" index entries: a write in the same timestamp tick would leave the stamp unchanged).
 _HASH_RACY_NS = 2_000_000_000
 
 
-def _load_hash_cache(path: Path) -> dict[str, list]:
+def _load_hash_cache(path: Path, fingerprint: str) -> dict[str, list]:
+    """The recorded entries, or ``{}`` for a file that is unreadable, of another version or of another extractor."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
-    if not isinstance(raw, dict) or raw.get("version") != _HASH_CACHE_VERSION:
+    if (
+        not isinstance(raw, dict)
+        or raw.get("version") != _HASH_CACHE_VERSION
+        or raw.get("fingerprint") != fingerprint
+    ):
         return {}
     entries = raw.get("entries")
     return entries if isinstance(entries, dict) else {}
 
 
-def _hash_files(all_files: list[str], cache_path: Path) -> dict[str, tuple[float, str]]:
-    """``{file: (mtime, md5)}`` for ``all_files``, rehashing only files whose (mtime_ns, size) moved.
+def _recorded_md5(entry: object, stamp: list[int]) -> str | None:
+    """The MD5 in a hash-cache entry ``[stamp, md5, hashed_at_ns]`` when it is well formed and still holds."""
+    if not isinstance(entry, list) or len(entry) != 3:
+        return None
+    recorded, digest, hashed_at = entry
+    if recorded != stamp or not isinstance(digest, str) or len(digest) != 32 or not isinstance(hashed_at, int):
+        return None
+    _size, mtime_ns, change_ns, _inode = stamp
+    return digest if hashed_at - max(mtime_ns, change_ns) > _HASH_RACY_NS else None
 
-    The MD5 of a file whose mtime_ns and size equal the recorded ones, and which was hashed more than
-    ``_HASH_RACY_NS`` after its last write, is the recorded MD5. The cache holds exactly the files hashed
-    by the latest call (bounded by the corpus), is versioned, and any read or write problem just means
-    every file is hashed, as before."""
+
+def _hash_files(
+    all_files: list[str], cache_path: Path, root: Path | None
+) -> dict[str, tuple[float, str]]:
+    """``{file: (mtime, md5)}`` for ``all_files``, rehashing only files whose stamp moved (see file_stamp).
+
+    The cache holds exactly the files hashed by the latest call (bounded by the corpus), names them the
+    way the manifest does (relative to ``root`` when given), and is tied to its version and to the
+    extractor. Any problem with it, or with one entry, just means those files are hashed again."""
     import time
 
-    cache = _load_hash_cache(cache_path)
+    from graphify.cache import extractor_fingerprint
+
+    fingerprint = extractor_fingerprint()
+    cache = _load_hash_cache(cache_path, fingerprint)
+    base = str(Path(root).resolve()) if root is not None else ""
     hashed: dict[str, tuple[float, str]] = {}
     fresh: dict[str, list] = {}
-    todo: list[tuple[str, os.stat_result]] = []
+    todo: list[tuple[str, str, float, list[int]]] = []
     for f in all_files:
         try:
             st = os.stat(f)
         except OSError:
             continue  # file deleted between detect() and manifest write
-        e = cache.get(f)
-        if (
-            isinstance(e, list) and len(e) == 4 and e[2]
-            and e[0] == st.st_mtime_ns and e[1] == st.st_size and e[3] - e[0] > _HASH_RACY_NS
-        ):
-            hashed[f] = (st.st_mtime, e[2])
-            fresh[f] = e
+        key = _rel_key_fast(f, base, root) if root is not None else f
+        stamp = file_stamp(f, st)
+        digest = _recorded_md5(cache.get(key), stamp)
+        if digest is not None:
+            hashed[f] = (st.st_mtime, digest)
+            fresh[key] = cache[key]
         else:
-            todo.append((f, st))
+            todo.append((f, key, st.st_mtime, stamp))
     if todo:
         started = time.time_ns()
         with ThreadPoolExecutor() as pool:
             digests = list(pool.map(lambda item: _md5_file(Path(item[0])), todo))
-        for (f, st), digest in zip(todo, digests):
-            hashed[f] = (st.st_mtime, digest)
+        for (f, key, mtime, stamp), digest in zip(todo, digests):
+            hashed[f] = (mtime, digest)
             if digest:
-                fresh[f] = [st.st_mtime_ns, st.st_size, digest, started]
+                fresh[key] = [stamp, digest, started]
     if fresh != cache:
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache_path.with_name(cache_path.name + ".tmp")
             tmp.write_text(
-                json.dumps({"version": _HASH_CACHE_VERSION, "entries": fresh}), encoding="utf-8"
+                json.dumps({"version": _HASH_CACHE_VERSION, "fingerprint": fingerprint, "entries": fresh}),
+                encoding="utf-8",
             )
             tmp.replace(cache_path)
         except OSError:
@@ -1673,7 +1697,7 @@ def save_manifest(
         except OSError:
             continue
 
-    hashed = _hash_files(all_files, Path(manifest_path).parent / _HASH_CACHE_NAME)
+    hashed = _hash_files(all_files, Path(manifest_path).parent / _HASH_CACHE_NAME, root)
 
     for f in all_files:
         if f not in hashed:

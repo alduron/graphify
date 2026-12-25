@@ -339,6 +339,7 @@ def _plain_save_manifest_text(files, manifest_path, kind, root):
 
 
 def test_save_manifest_bytes_equal_plain_and_hash_cache_reused(tmp_path, monkeypatch):
+    monkeypatch.setattr(detect_mod, "_HASH_RACY_NS", -1)  # the files were changed a moment ago
     root = tmp_path.resolve()
     files = _manifest_files(root)
     mpath = str(root / "out" / "manifest.json")

@@ -7,8 +7,9 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 from pathlib import Path
+
+from graphify.file_state import file_stamp, open_temp_beside
 
 # Output directory name — override with GRAPHIFY_OUT env var for worktrees or
 # shared-output setups. Accepts a relative name ("graphify-out-feature") or an
@@ -104,11 +105,11 @@ def _body_content(content: bytes) -> bytes:
     return text[closer.start() + 3:].encode()
 
 
-# Stat-based index: maps absolute path → {size, mtime_ns, hash}.
-# Loaded once per process, flushed via atexit. Skips full file reads when
-# size+mtime_ns are unchanged — same trade-off as make(1).
+# Stat-based index: maps absolute path -> {stamp, hash}, stamp = file_stamp()
+# (size, mtime, change time, inode). Loaded once per process, flushed via
+# atexit. Skips full file reads when the stamp is unchanged.
 # Correctness risks: `touch` causes a harmless extra re-hash; same-size edits
-# within NFS second-resolution mtime have a 1-second window (same as make).
+# within NFS second-resolution times have a 1-second window (same as make).
 # Use `graphify extract --force` to bypass when needed.
 _stat_index: dict[str, dict] = {}
 _stat_index_root: Path | None = None
@@ -174,9 +175,9 @@ def _ensure_stat_index(root: Path) -> None:
     if p.exists():
         try:
             loaded = json.loads(p.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, RecursionError, OSError):  # not JSON, not UTF-8, unreadable: start over
             loaded = {}
-        # The stat index maps (size, mtime_ns) -> a PREVIOUSLY COMPUTED hash, so it would hand back
+        # The stat index maps a file stamp -> a PREVIOUSLY COMPUTED hash, so it would hand back
         # pre-fingerprint keys and defeat the invalidation above. Drop it wholesale when the
         # extractor changed.
         if isinstance(loaded, dict) and loaded.get("_fingerprint") == extractor_fingerprint():
@@ -196,7 +197,7 @@ def _flush_stat_index() -> None:
     p = _stat_index_file(_stat_index_root)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix="stat-index.", suffix=".tmp")
+        fd, tmp = open_temp_beside(p)
         try:
             os.write(fd, json.dumps(_stat_index, separators=(",", ":")).encode())
             os.close(fd)
@@ -229,7 +230,7 @@ def _normalize_path(path: Path) -> Path:
 def file_hash(path: Path, root: Path = Path(".")) -> str:
     """SHA256 of file contents + path relative to root.
 
-    Uses a stat-based fastpath (size + mtime_ns) to skip full reads when the
+    Uses a stat-based fastpath (see file_stamp) to skip full reads when the
     file hasn't changed. Falls through to full SHA256 on first encounter or
     when stat changes. Index is flushed atomically at process exit.
 
@@ -249,13 +250,11 @@ def file_hash(path: Path, root: Path = Path(".")) -> str:
     _ensure_stat_index(root)
     p_resolved = _resolve(p)
     abs_key = str(p_resolved)
-    st: "os.stat_result | None" = None
+    stamp: list[int] | None = None
     try:
-        st = p.stat()
+        stamp = file_stamp(p, p.stat())
         entry = _stat_index.get(abs_key)
-        if (entry
-                and entry.get("size") == st.st_size
-                and entry.get("mtime_ns") == st.st_mtime_ns):
+        if isinstance(entry, dict) and entry.get("stamp") == stamp and isinstance(entry.get("hash"), str):
             return entry["hash"]
     except OSError:
         pass
@@ -276,8 +275,8 @@ def file_hash(path: Path, root: Path = Path(".")) -> str:
         h.update(p_resolved.as_posix().lower().encode())
     digest = h.hexdigest()
 
-    if st is not None:
-        _stat_index[abs_key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "hash": digest}
+    if stamp is not None:
+        _stat_index[abs_key] = {"stamp": stamp, "hash": digest}
         _stat_index_dirty = True
 
     return digest
@@ -435,7 +434,7 @@ def save_cached(path: Path, result: dict, root: Path = Path("."), kind: str = "a
     h = file_hash(p, root)
     target_dir = cache_dir(root, kind)
     entry = target_dir / f"{h}.json"
-    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=f"{h}.", suffix=".tmp")
+    fd, tmp_path = open_temp_beside(entry)
     try:
         os.write(fd, json.dumps(on_disk).encode())
         os.close(fd)
