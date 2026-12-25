@@ -51,6 +51,8 @@ def update_graph(
     maps every project file, relative to ``root``, to its path. All other names are relative to ``root``."""
     old = _Before(graph.get("nodes", []), graph_edges(graph), state)
     old_files = set(state.files)
+    if any(n.get("_origin") == "ast" and n.get("source_file") and n["source_file"] not in old_files for n in old.nodes):
+        return None  # the graph names its files in another way, or was changed since
     every_file = old_files | files.keys()
     changed = changed | (old_files ^ files.keys())
     importers = _affected_by_paths(changed, old_files, files, old.edges)

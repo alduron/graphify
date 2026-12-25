@@ -512,8 +512,9 @@ def test_update_with_absolute_paths_in_prior_graph_takes_the_plain_comparison(tm
             n["source_file"] = str(root / "pkg" / "c.py")
     graph.write_text(json.dumps(data, indent=2), encoding="utf-8")
     assert _rebuild_code(root, changed_paths=[root / "pkg" / "b.py"], no_cluster=True, out_dir=out, acquire_lock=False)
-    nodes, _ = _nodes_edges(out)
-    assert not any(str(root) in n for n in nodes)
+    nodes = json.loads(graph.read_text(encoding="utf-8"))["nodes"]
+    assert {n["source_file"] for n in nodes if "source_file" in n} >= {"pkg/c.py"}
+    assert not any(os.path.isabs(n.get("source_file", "")) for n in nodes)
 
 
 def test_no_cluster_update_skips_word_count(tmp_path, monkeypatch):
