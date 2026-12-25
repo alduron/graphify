@@ -335,6 +335,7 @@ dist/
 **Recommended `.gitignore` additions:**
 ```
 graphify-out/cost.json        # local only
+graphify-out/manifest_hashes.json   # local only: file stamps of this machine
 # graphify-out/cache/         # optional: commit for speed, skip to keep repo small
 ```
 
