@@ -16392,6 +16392,9 @@ def extract(
     root = root.resolve()
     _RESOLVE_MEMO.clear()
     _SOURCE_KEY_MEMO.clear()
+    from graphify.cache import clear_run_memos
+
+    clear_run_memos()
     _prefetch_files(paths)
 
     effective_root = cache_root or root

@@ -31,6 +31,26 @@ try:
 except Exception:
     _EXTRACTOR_VERSION = "unknown"
 
+# Per-run memos for work that is the same for every file of a run: the resolved cache directory and
+# resolved paths. Cleared by clear_run_memos() at the start of each extraction.
+_cache_dir_memo: dict[tuple[str, str, str, str], Path] = {}
+_resolve_memo: dict[Path, Path] = {}
+
+
+def _resolve(path: Path) -> Path:
+    try:
+        return _resolve_memo[path]
+    except KeyError:
+        resolved = path.resolve()
+        _resolve_memo[path] = resolved
+        return resolved
+
+
+def clear_run_memos() -> None:
+    _cache_dir_memo.clear()
+    _resolve_memo.clear()
+
+
 # Version dirs already swept this process — cleanup runs once per (base, version).
 _cleaned_ast_dirs: set[str] = set()
 
@@ -149,7 +169,7 @@ def _ensure_stat_index(root: Path) -> None:
     global _stat_index, _stat_index_root, _stat_index_dirty
     if _stat_index_root is not None:
         return
-    _stat_index_root = Path(root).resolve()
+    _stat_index_root = _resolve(Path(root))
     p = _stat_index_file(_stat_index_root)
     if p.exists():
         try:
@@ -227,7 +247,8 @@ def file_hash(path: Path, root: Path = Path(".")) -> str:
         raise IsADirectoryError(f"file_hash requires a file, got: {p}")
 
     _ensure_stat_index(root)
-    abs_key = str(p.resolve())
+    p_resolved = _resolve(p)
+    abs_key = str(p_resolved)
     st: "os.stat_result | None" = None
     try:
         st = p.stat()
@@ -249,10 +270,10 @@ def file_hash(path: Path, root: Path = Path(".")) -> str:
     h.update(content)
     h.update(b"\x00")
     try:
-        rel = p.resolve().relative_to(Path(root).resolve())
+        rel = p_resolved.relative_to(_resolve(Path(root)))
         h.update(rel.as_posix().lower().encode())
     except ValueError:
-        h.update(p.resolve().as_posix().lower().encode())
+        h.update(p_resolved.as_posix().lower().encode())
     digest = h.hexdigest()
 
     if st is not None:
@@ -276,7 +297,7 @@ def _relativize_source_files_in(payload: dict, root: Path) -> None:
     :func:`graphify.detect._to_relative_for_storage`.
     """
     try:
-        root_resolved = Path(root).resolve()
+        root_resolved = _resolve(Path(root))
     except OSError:
         return
     for bucket in ("nodes", "edges", "hyperedges"):
@@ -307,7 +328,7 @@ def _absolutize_source_files_in(payload: dict, root: Path) -> None:
     absolute ``source_file`` values pass through unchanged.
     """
     try:
-        root_resolved = Path(root).resolve()
+        root_resolved = _resolve(Path(root))
     except OSError:
         return
     for bucket in ("nodes", "edges", "hyperedges"):
@@ -337,12 +358,16 @@ def cache_dir(root: Path = Path("."), kind: str = "ast") -> Path:
     contents. Semantic entries live unversioned in graphify-out/cache/semantic/
     (re-extraction costs LLM calls).
     """
-    _out = Path(_GRAPHIFY_OUT)
-    base = _out if _out.is_absolute() else Path(root).resolve() / _out
-    d = base / "cache" / kind
-    if kind == "ast":
-        d = d / f"v{_EXTRACTOR_VERSION}"
-        _cleanup_stale_ast_entries(d.parent, d)
+    memo_key = (str(root), _GRAPHIFY_OUT, kind, _EXTRACTOR_VERSION)
+    d = _cache_dir_memo.get(memo_key)
+    if d is None:
+        _out = Path(_GRAPHIFY_OUT)
+        base = _out if _out.is_absolute() else _resolve(Path(root)) / _out
+        d = base / "cache" / kind
+        if kind == "ast":
+            d = d / f"v{_EXTRACTOR_VERSION}"
+            _cleanup_stale_ast_entries(d.parent, d)
+        _cache_dir_memo[memo_key] = d
     d.mkdir(parents=True, exist_ok=True)
     return d
 
