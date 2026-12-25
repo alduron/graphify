@@ -236,19 +236,134 @@ def _changed_path_candidates(raw: Path, *, change_root: Path, watch_root: Path) 
     return candidates
 
 
-def _relativize_source_files(payload: dict, root: Path) -> None:
+def _relativize_source_files(payload: dict, root: Path, touched: "set[int] | None" = None) -> int:
+    """Rewrite absolute ``source_file`` values under ``root`` as root-relative posix paths, in place.
+
+    The rewrite is a function of the path text alone, and a graph has a few thousand distinct
+    ``source_file`` strings on hundreds of thousands of items, so each distinct string is decided once.
+    Returns how many items were rewritten; ``touched`` (when given) collects their ``id()``."""
+    decided: dict[str, str | None] = {}
+    changed = 0
     for bucket in ("nodes", "edges", "hyperedges"):
         for item in payload.get(bucket, []):
             source = item.get("source_file")
             if not source:
                 continue
-            source_path = Path(source)
-            if not source_path.is_absolute():
+            if source in decided:
+                rel = decided[source]
+            else:
+                rel = None
+                source_path = Path(source)
+                if source_path.is_absolute():
+                    try:
+                        rel = source_path.resolve().relative_to(root).as_posix()
+                    except ValueError:
+                        rel = None
+                decided[source] = rel
+            if rel is not None:
+                item["source_file"] = rel
+                changed += 1
+                if touched is not None:
+                    touched.add(id(item))
+    return changed
+
+
+def _resolved_set(paths: list[Path]) -> set[Path]:
+    """``{p.resolve() for p in paths}`` resolving each directory once instead of each file.
+
+    A file that is not itself a link resolves to its resolved parent joined with its own name; a link (or
+    anything that cannot be told apart) takes the original ``Path.resolve``."""
+    parents: dict[Path, Path] = {}
+    out: set[Path] = set()
+    for p in paths:
+        try:
+            if os.path.islink(p):
+                out.add(p.resolve())
                 continue
-            try:
-                item["source_file"] = source_path.resolve().relative_to(root).as_posix()
-            except ValueError:
-                continue
+            parent = p.parent
+            resolved_parent = parents.get(parent)
+            if resolved_parent is None:
+                resolved_parent = parents[parent] = parent.resolve()
+            out.add(resolved_parent / p.name)
+        except OSError:
+            out.add(p.resolve())
+    return out
+
+
+_SCALARS = frozenset({str, int, float, bool, type(None)})
+
+
+def _indent2_text(value, depth: int) -> str:
+    """``json.dumps(value, indent=2, ensure_ascii=False)`` for a value that sits at nesting ``depth``
+    (the first line is not indented; later lines carry the depth's indentation already)."""
+    text = json.dumps(value, indent=2, ensure_ascii=False)
+    return text if depth == 0 else text.replace("\n", "\n" + "  " * depth)
+
+
+def _item_text(item) -> str:
+    """One element of a top-level list (depth 2), byte-equal to the indent=2 encoder's output.
+
+    ``json.dumps(..., indent=2)`` runs the pure-Python encoder; a dict whose values are all scalars is
+    encoded in C instead, with the item separator carrying the line break and indentation (a scalar's text
+    never contains a raw newline, so nothing else differs). Anything else takes the slow encoder."""
+    if type(item) is dict and item and _SCALARS.issuperset(map(type, item.values())) and all(
+        type(k) is str for k in item
+    ):
+        body = json.dumps(item, ensure_ascii=False, separators=(",\n      ", ": "))
+        return "    {\n      " + body[1:-1] + "\n    }"
+    return "    " + _indent2_text(item, 2)
+
+
+def _json_text_fast(data: dict) -> str:
+    """Byte-equal to ``_json_text(data)`` (``json.dumps(data, indent=2, ensure_ascii=False) + "\\n"``)
+    for a dict, without running the pure-Python encoder over every node and edge."""
+    if type(data) is not dict or not data:
+        return _json_text(data)
+    parts: list[str] = []
+    for key, value in data.items():
+        if type(key) is not str:
+            return _json_text(data)
+        head = "  " + json.dumps(key, ensure_ascii=False) + ": "
+        if type(value) is list and value:
+            parts.append(head + "[\n" + ",\n".join(_item_text(v) for v in value) + "\n  ]")
+        else:
+            parts.append(head + _indent2_text(value, 1))
+    return "{\n" + ",\n".join(parts) + "\n}\n"
+
+
+def _canonical_equal(existing: dict, candidate: dict) -> bool:
+    """``json.dumps(_canonical_graph_for_compare(existing), sort_keys=True) == ...(candidate)``.
+
+    The canonical form sorts each of nodes/links/edges/hyperedges, so those lists compare as multisets of
+    their elements' JSON text. An element object present in BOTH lists (the nodes and edges a rebuild keeps
+    are the very dicts it parsed) is equal on both sides by identity and needs no serialising; only the
+    elements unique to one side are compared, which for one edited file is a few hundred rather than a few
+    hundred thousand. Everything else is compared as the original does."""
+    list_keys = ("nodes", "links", "edges", "hyperedges")
+    e = {k: v for k, v in existing.items() if k != "built_at_commit"}
+    c = {k: v for k, v in candidate.items() if k != "built_at_commit"}
+    if set(e) != set(c):
+        return False
+    for key in e:
+        ev, cv = e[key], c[key]
+        if key in list_keys and isinstance(ev, list) and isinstance(cv, list):
+            if len(ev) != len(cv):
+                return False
+            ids_e = {id(x) for x in ev}
+            ids_c = {id(x) for x in cv}
+            # Identity only stands in for equality when no object is listed twice on either side.
+            shared = ids_e & ids_c if len(ids_e) == len(ev) and len(ids_c) == len(cv) else set()
+            only_e = [x for x in ev if id(x) not in shared]
+            only_c = [x for x in cv if id(x) not in shared]
+            if len(only_e) != len(only_c):
+                return False
+            fe = sorted(json.dumps(x, sort_keys=True, ensure_ascii=False) for x in only_e)
+            fc = sorted(json.dumps(x, sort_keys=True, ensure_ascii=False) for x in only_c)
+            if fe != fc:
+                return False
+        elif json.dumps(ev, sort_keys=True, ensure_ascii=False) != json.dumps(cv, sort_keys=True, ensure_ascii=False):
+            return False
+    return True
 
 
 def _node_community_map(graph_data: dict) -> dict[str, int]:
@@ -548,7 +663,12 @@ def _rebuild_code(
             kwargs = {"manifest_path": str(out / "manifest.json")} if out_dir is not None else {}
             save_manifest(files, kind="ast", root=project_root, **kwargs)
 
-        detected = detect(watch_path, follow_symlinks=follow_symlinks, extra_excludes=extra_excludes)
+        # The word count only feeds the clustered path's report (``detection`` below); the no-cluster write
+        # never reads it, so do not read every file in the tree just to count words.
+        detected = detect(
+            watch_path, follow_symlinks=follow_symlinks, extra_excludes=extra_excludes,
+            count_corpus_words=not no_cluster,
+        )
         code_files = [Path(f) for f in detected['files']['code']]
 
         # Include document files that have AST extractors (e.g. .md, .mdx, .qmd)
@@ -570,7 +690,7 @@ def _rebuild_code(
                 deleted_paths.add(_nsf(str(path), str(root)) or str(path))
 
         if changed_paths is not None:
-            code_set = {p.resolve() for p in code_files}
+            code_set = _resolved_set(code_files)
             wanted: list[Path] = []
             change_root = Path.cwd().resolve()
             for raw in changed_paths:
@@ -639,13 +759,18 @@ def _rebuild_code(
         # otherwise the old nodes for those files would survive forever.
         existing_graph = out / "graph.json"
         existing_graph_data: dict = {}
+        # ``existing_pristine``: ``existing_graph_data`` still equals graph.json as it sits on disk, and
+        # ``preserved_ids`` names the parsed objects carried into the rebuilt graph, so the no-change
+        # comparison below can skip re-reading the file and skip the elements both sides share.
+        existing_pristine = False
+        preserved_ids: set[int] = set()
         if existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
                 existing = json.loads(existing_graph.read_text(encoding="utf-8"))
                 existing_graph_data = existing
                 new_ast_ids = {n["id"] for n in result["nodes"]}
-                _relativize_source_files(existing, project_root)
+                existing_pristine = _relativize_source_files(existing, project_root) == 0
                 evict_sources: set[str] = set(deleted_paths)
                 if changed_paths is not None:
                     for p in extract_targets:
@@ -707,21 +832,27 @@ def _rebuild_code(
                 for p in extract_targets:
                     for _root in (project_root, watch_root):
                         edge_evict_sources.add(_nsf(str(p), str(_root)) or str(p))
-                def _edge_evicted(e: dict) -> bool:
-                    if not edge_evict_sources:
-                        return False
-                    sf = e.get("source_file")
-                    if not sf:
-                        return False
-                    if sf in edge_evict_sources:
-                        return True
-                    norm = _nsf(sf, str(project_root))
-                    return bool(norm) and norm in edge_evict_sources
+                # Whether an edge is evicted depends on its source_file string only, and a graph has a few
+                # thousand distinct ones on hundreds of thousands of edges: decide each string once.
+                existing_edges = existing.get("links", existing.get("edges", []))
+                evicted_sources: set = set()
+                if edge_evict_sources:
+                    for sf in {e.get("source_file") for e in existing_edges}:
+                        if not sf:
+                            continue
+                        if sf in edge_evict_sources:
+                            evicted_sources.add(sf)
+                            continue
+                        norm = _nsf(sf, str(project_root))
+                        if norm and norm in edge_evict_sources:
+                            evicted_sources.add(sf)
                 preserved_edges = [
-                    e for e in existing.get("links", existing.get("edges", []))
+                    e for e in existing_edges
                     if e.get("source") in all_ids and e.get("target") in all_ids
-                    and not _edge_evicted(e)
+                    and e.get("source_file") not in evicted_sources
                 ]
+                preserved_ids = {id(x) for x in preserved_nodes}
+                preserved_ids.update(id(x) for x in preserved_edges)
                 result = {
                     "nodes": result["nodes"] + preserved_nodes,
                     "edges": result["edges"] + preserved_edges,
@@ -732,7 +863,10 @@ def _rebuild_code(
             except Exception:
                 pass  # corrupt graph.json - proceed with AST-only
 
-        _relativize_source_files(result, project_root)
+        touched_ids: set[int] = set()
+        _relativize_source_files(result, project_root, touched_ids)
+        if existing_pristine and not touched_ids.isdisjoint(preserved_ids):
+            existing_pristine = False  # a parsed object was rewritten after parsing: graph.json differs
         # Source files re-extracted this run — their symbol sets may legitimately
         # shrink (a removed function), so the shrink-guard should not block the
         # write when every lost node belongs to one of them (or a deleted file).
@@ -764,19 +898,20 @@ def _rebuild_code(
                 "nodes": _dedupe_nodes(result.get("nodes", [])),
                 "links": _dedupe_edges(result.get("edges", [])),
             }
-            candidate_graph_text = _json_text(candidate_graph_data)
             same_graph = False
             if existing_graph.exists():
                 try:
                     check_graph_file_size_cap(existing_graph)
-                    existing_payload = json.loads(existing_graph.read_text(encoding="utf-8"))
-                    same_graph = (
-                        json.dumps(_canonical_graph_for_compare(existing_payload), sort_keys=True, ensure_ascii=False)
-                        == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
-                    )
+                    if existing_pristine and existing_graph_data:
+                        # What was parsed above IS graph.json (nothing was rewritten): no second read.
+                        existing_payload = existing_graph_data
+                    else:
+                        existing_payload = json.loads(existing_graph.read_text(encoding="utf-8"))
+                    same_graph = _canonical_equal(existing_payload, candidate_graph_data)
                 except Exception:
                     same_graph = False
             if not same_graph:
+                candidate_graph_text = _json_text_fast(candidate_graph_data)
                 if not _check_shrink(
                     force, existing_graph_data, candidate_graph_data,
                     had_explicit_deletions=bool(deleted_paths),

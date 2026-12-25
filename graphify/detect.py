@@ -860,6 +860,18 @@ def _prepare_ignore_patterns(patterns: list[tuple[Path, str]]) -> list:
     if cached is not None and cached[0] is patterns and cached[1] == len(patterns):
         return cached[2]
     out = []
+    for anchor, negated, anchored, normp in _normalized_ignore_patterns(patterns):
+        out.append((anchor, negated, anchored, re.compile(fnmatch.translate(normp)).match))
+    _IGNORE_PREP = (patterns, len(patterns), out)
+    return out
+
+
+def _normalized_ignore_patterns(patterns: list[tuple[Path, str]]) -> list[tuple[Path, bool, bool, str]]:
+    """(anchor, negated, anchored, normcased pattern text) per usable pattern, in order.
+
+    The one place a raw pattern is split into its flags and text, so the compiled form
+    (``_prepare_ignore_patterns``) and the bitmask evaluator (``_FastIgnore``) index the same list."""
+    out = []
     for anchor, pattern in patterns:
         negated = pattern.startswith("!")
         raw = pattern[1:] if negated else pattern
@@ -867,10 +879,135 @@ def _prepare_ignore_patterns(patterns: list[tuple[Path, str]]) -> list:
         p = raw.strip("/")
         if not p:
             continue
-        match = re.compile(fnmatch.translate(os.path.normcase(p))).match
-        out.append((anchor, negated, anchored, match))
-    _IGNORE_PREP = (patterns, len(patterns), out)
+        out.append((anchor, negated, anchored, os.path.normcase(p)))
     return out
+
+
+_GLOB_CHARS = "*?["
+
+
+class _StrMatcher:
+    """Bitmask of the patterns that match one already-normcased candidate string.
+
+    The original evaluator calls each pattern's compiled fnmatch regex on every candidate. Two kinds of
+    pattern are equal to a cheaper test by construction: a pattern with no glob character matches only its
+    own text (fnmatch.translate gives an escaped literal anchored at both ends), and ``*tail`` with no
+    further glob character matches exactly the strings that end in ``tail`` (``.*`` is DOTALL). Anything
+    else keeps its regex."""
+
+    __slots__ = ("lit", "suffix", "tails", "rx")
+
+    def __init__(self, entries: list[tuple[int, str, object]]) -> None:
+        self.lit: dict[str, int] = {}
+        suffix: dict[str, int] = {}
+        self.rx: list[tuple[int, object]] = []
+        for index, normp, match in entries:
+            bit = 1 << index
+            if not any(c in normp for c in _GLOB_CHARS):
+                self.lit[normp] = self.lit.get(normp, 0) | bit
+            elif normp.startswith("*") and len(normp) > 1 and not any(c in normp[1:] for c in _GLOB_CHARS):
+                suffix[normp[1:]] = suffix.get(normp[1:], 0) | bit
+            else:
+                self.rx.append((bit, match))
+        self.suffix = tuple(suffix.items())
+        self.tails = tuple(suffix)
+
+    def mask(self, s: str) -> int:
+        m = self.lit.get(s, 0)
+        if self.tails and s.endswith(self.tails):
+            for tail, bit in self.suffix:
+                if s.endswith(tail):
+                    m |= bit
+        for bit, match in self.rx:
+            if match(s) is not None:
+                m |= bit
+        return m
+
+
+class _FastIgnore:
+    """``_is_ignored`` for the directories and files of ONE ``os.walk`` over ``root``, with the same answers.
+
+    Why the answers are the same. For an unanchored pattern the original tests the regex against the
+    target's root-relative path, its name, and every path component and component prefix of the relative
+    path (and the same again relative to the pattern's own anchor when that is not the root). The candidate
+    set of a path is therefore the candidate set of its parent plus its own name and its own full relative
+    path. So the set of unanchored patterns that matched (a bitmask) is the parent's mask OR the matches of
+    just those two new strings, and a walk that has already decided the parent need not test the components
+    again. Anchored patterns match the whole relative path only, so they are tested per target. Last match
+    wins, so the highest set bit decides (negated = re-included). The parent-exclusion rule is satisfied by
+    the walk itself: a directory is only descended into after it was found not ignored.
+    """
+
+    def __init__(self, root: Path, patterns: list[tuple[Path, str]]) -> None:
+        self.root = root
+        prepared = _prepare_ignore_patterns(patterns)
+        normalized = _normalized_ignore_patterns(patterns)
+        self.negated = [n[1] for n in normalized]
+        un_all: list[tuple[int, str, object]] = []
+        un_anchor: dict[Path, list[tuple[int, str, object]]] = {}
+        an: dict[Path, list[tuple[int, str, object]]] = {}
+        for index, ((anchor, negated, anchored, normp), prep) in enumerate(zip(normalized, prepared)):
+            entry = (index, normp, prep[3])
+            if anchored:
+                an.setdefault(anchor, []).append(entry)
+            else:
+                un_all.append(entry)
+                if anchor != root:
+                    un_anchor.setdefault(anchor, []).append(entry)
+
+        def _prefix(anchor: Path) -> str | None:
+            if anchor == root:
+                return ""
+            try:
+                return str(root.relative_to(anchor)).replace(os.sep, "/")
+            except ValueError:
+                return None
+
+        # Only anchors at the root or above it have a fixed prefix for every target. A pattern anchored
+        # BELOW the root applies to some targets only; detect() never builds one (``.gitignore`` files are
+        # read from the root and its ancestors), and such a list is left to the plain evaluator.
+        self.usable = all(
+            anchor == root or _prefix(anchor) is not None
+            for anchor in {*un_anchor, *an}
+        )
+        self.un_all = _StrMatcher(un_all)
+        self.un_anchor = [
+            (_StrMatcher(entries), pre) for anchor, entries in un_anchor.items()
+            if (pre := _prefix(anchor)) is not None
+        ]
+        self.an = [
+            (_StrMatcher(entries), pre) for anchor, entries in an.items()
+            if (pre := _prefix(anchor)) is not None
+        ]
+        self._names: dict[str, int] = {}
+        # The mask every top-level entry inherits: components of the root's own path below an anchor that
+        # is above the root (those are candidates for every target, and the same for all of them).
+        base = 0
+        for matcher, pre in self.un_anchor:
+            parts = pre.split("/")
+            for k in range(len(parts)):
+                base |= matcher.mask(os.path.normcase(parts[k]))
+                base |= matcher.mask(os.path.normcase("/".join(parts[:k + 1])))
+        self.base_mask = base
+
+    def unanchored(self, parent_mask: int, name: str, rel: str) -> int:
+        """Mask of unanchored patterns that matched the entry ``name`` at root-relative ``rel``."""
+        nn = os.path.normcase(name)
+        by_name = self._names.get(nn)
+        if by_name is None:
+            by_name = self._names[nn] = self.un_all.mask(nn)
+        m = parent_mask | by_name | self.un_all.mask(os.path.normcase(rel))
+        for matcher, pre in self.un_anchor:
+            m |= matcher.mask(os.path.normcase(pre + "/" + rel))
+        return m
+
+    def decide(self, unanchored_mask: int, rel: str) -> bool:
+        m = unanchored_mask
+        for matcher, pre in self.an:
+            m |= matcher.mask(os.path.normcase(rel if not pre else pre + "/" + rel))
+        if not m:
+            return False
+        return not self.negated[m.bit_length() - 1]
 
 
 def _is_ignored(
@@ -1136,8 +1273,27 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     seen: set[Path] = set()
     all_files: list[Path] = []
 
+    # One incremental evaluator for the whole walk (see _FastIgnore): the walk decides every directory
+    # before it descends, so a directory's ignore state is built from its parent's, and each file only
+    # tests its own name and relative path. ``dir_masks`` maps a walked directory to that state;
+    # ``ignored_files`` holds the files the evaluator found ignored, replacing the per-file
+    # ``_is_ignored`` call below with the same answer.
+    fast = _FastIgnore(root, ignore_patterns) if ignore_patterns else None
+    if fast is not None and not fast.usable:
+        fast = None
+    root_prefix = str(root)
+    if root_prefix.endswith(os.sep):
+        root_prefix = root_prefix[:-1]
+    dir_masks: dict[str, int] = {}
+    ignored_files: set[str] = set()
+
+    def _rel_of(dirpath: str) -> str:
+        return dirpath[len(root_prefix) + 1:].replace(os.sep, "/") if len(dirpath) > len(root_prefix) else ""
+
     for scan_root in scan_paths:
         in_memory_tree = memory_dir.exists() and str(scan_root).startswith(str(memory_dir))
+        if fast is not None and not in_memory_tree:
+            dir_masks[str(scan_root)] = fast.base_mask
         for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=follow_symlinks):
             dp = Path(dirpath)
             if follow_symlinks and os.path.islink(dirpath):
@@ -1146,7 +1302,25 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 if parent_real == real or parent_real.startswith(real + os.sep):
                     dirnames.clear()
                     continue
-            if not in_memory_tree:
+            if not in_memory_tree and fast is not None:
+                parent_mask = dir_masks.pop(dirpath, 0)
+                rel_dir = _rel_of(dirpath)
+                kept: list[str] = []
+                for d in dirnames:
+                    if _is_noise_dir(d, dp) or _is_nested_repo_root(dp / d):
+                        continue
+                    rel = f"{rel_dir}/{d}" if rel_dir else d
+                    mask = fast.unanchored(parent_mask, d, rel)
+                    if fast.decide(mask, rel):
+                        continue
+                    dir_masks[os.path.join(dirpath, d)] = mask
+                    kept.append(d)
+                dirnames[:] = kept
+                for fname in filenames:
+                    rel = f"{rel_dir}/{fname}" if rel_dir else fname
+                    if fast.decide(fast.unanchored(parent_mask, fname, rel), rel):
+                        ignored_files.add(str(dp / fname))
+            elif not in_memory_tree:
                 # Prune noise dirs in-place so os.walk never descends into them.
                 # Dot dirs are allowed — users often want .github/, .claude/, etc.
                 # Framework caches (.next, .nuxt, …) are caught by _is_noise_dir.
@@ -1184,7 +1358,10 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             # Skip files inside our own converted/ dir (avoid re-processing sidecars)
             if str(p).startswith(str(converted_dir)):
                 continue
-        if not in_memory and _is_ignored(p, root, ignore_patterns, _cache=ignore_cache):
+        if not in_memory and (
+            str(p) in ignored_files if fast is not None
+            else _is_ignored(p, root, ignore_patterns, _cache=ignore_cache)
+        ):
             continue
         if _is_sensitive(p):
             skipped_sensitive.append(str(p))
@@ -1350,7 +1527,100 @@ def load_manifest(
         return {}
     if root is None or not isinstance(raw, dict):
         return raw
-    return {_to_absolute_from_storage(k, root): v for k, v in raw.items()}
+    base = str(Path(root).resolve())
+    return {_abs_key_fast(k, base, root): v for k, v in raw.items()}
+
+
+def _plain_segments(rest: str) -> bool:
+    """True when ``rest`` (a separator-joined relative path) has no empty, ``.`` or ``..`` segment."""
+    return all(seg not in ("", ".", "..") for seg in rest.split(os.sep))
+
+
+def _abs_key_fast(key: str, base: str, root: Path) -> str:
+    """``_to_absolute_from_storage(key, root)`` without resolving ``root`` once per key.
+
+    ``base`` is ``str(Path(root).resolve())``. Only a plain relative key (no drive, no leading separator,
+    no ``.``/``..``/empty segment) is joined by hand; everything else takes the original path."""
+    if (
+        key and ":" not in key and "\\" not in key and not key.startswith("/")
+        and _plain_segments(key.replace("/", os.sep))
+    ):
+        return (base if base.endswith(os.sep) else base + os.sep) + key.replace("/", os.sep)
+    return _to_absolute_from_storage(key, root)
+
+
+def _rel_key_fast(key: str, base: str, root: Path) -> str:
+    """``_to_relative_for_storage(key, root)`` without resolving ``root`` once per key (see _abs_key_fast)."""
+    prefix = base if base.endswith(os.sep) else base + os.sep
+    if key.startswith(prefix) and "/" not in key and _plain_segments(key[len(prefix):]):
+        return key[len(prefix):].replace(os.sep, "/")
+    return _to_relative_for_storage(key, root)
+
+
+_HASH_CACHE_NAME = "manifest_hashes.json"
+_HASH_CACHE_VERSION = 1
+#: An MD5 recorded less than this long after the file's last write is not trusted (the same reasoning as
+#: git's "racy" index entries: a write in the same timestamp tick would leave mtime and size unchanged).
+_HASH_RACY_NS = 2_000_000_000
+
+
+def _load_hash_cache(path: Path) -> dict[str, list]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != _HASH_CACHE_VERSION:
+        return {}
+    entries = raw.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
+def _hash_files(all_files: list[str], cache_path: Path) -> dict[str, tuple[float, str]]:
+    """``{file: (mtime, md5)}`` for ``all_files``, rehashing only files whose (mtime_ns, size) moved.
+
+    The MD5 of a file whose mtime_ns and size equal the recorded ones, and which was hashed more than
+    ``_HASH_RACY_NS`` after its last write, is the recorded MD5. The cache holds exactly the files hashed
+    by the latest call (bounded by the corpus), is versioned, and any read or write problem just means
+    every file is hashed, as before."""
+    import time
+
+    cache = _load_hash_cache(cache_path)
+    hashed: dict[str, tuple[float, str]] = {}
+    fresh: dict[str, list] = {}
+    todo: list[tuple[str, os.stat_result]] = []
+    for f in all_files:
+        try:
+            st = os.stat(f)
+        except OSError:
+            continue  # file deleted between detect() and manifest write
+        e = cache.get(f)
+        if (
+            isinstance(e, list) and len(e) == 4 and e[2]
+            and e[0] == st.st_mtime_ns and e[1] == st.st_size and e[3] - e[0] > _HASH_RACY_NS
+        ):
+            hashed[f] = (st.st_mtime, e[2])
+            fresh[f] = e
+        else:
+            todo.append((f, st))
+    if todo:
+        started = time.time_ns()
+        with ThreadPoolExecutor() as pool:
+            digests = list(pool.map(lambda item: _md5_file(Path(item[0])), todo))
+        for (f, st), digest in zip(todo, digests):
+            hashed[f] = (st.st_mtime, digest)
+            if digest:
+                fresh[f] = [st.st_mtime_ns, st.st_size, digest, started]
+    if fresh != cache:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_name(cache_path.name + ".tmp")
+            tmp.write_text(
+                json.dumps({"version": _HASH_CACHE_VERSION, "entries": fresh}), encoding="utf-8"
+            )
+            tmp.replace(cache_path)
+        except OSError:
+            pass
+    return hashed
 
 
 def save_manifest(
@@ -1390,23 +1660,20 @@ def save_manifest(
     # of files don't silently erase entries for untouched files (#917).
     # Prune entries whose file no longer exists on disk — those are genuine
     # deletions that detect_incremental() should treat as gone.
+    all_files = [f for file_list in files.values() for f in file_list]
+    present = set(all_files)  # detect() just listed these, so they exist: no stat needed to seed them
     manifest: dict[str, dict] = {}
     for f, entry in existing.items():
         normalised = _normalise_entry(entry)
         if normalised is None:
             continue
         try:
-            if Path(f).exists():
+            if f in present or os.path.exists(f):
                 manifest[f] = normalised
         except OSError:
             continue
 
-    all_files = [f for file_list in files.values() for f in file_list]
-    with ThreadPoolExecutor() as pool:
-        raw = pool.map(_stat_and_hash, all_files)
-    hashed: dict[str, tuple[float, str]] = {
-        r[0]: (r[1], r[2]) for r in raw if r is not None
-    }
+    hashed = _hash_files(all_files, Path(manifest_path).parent / _HASH_CACHE_NAME)
 
     for f in all_files:
         if f not in hashed:
@@ -1429,7 +1696,8 @@ def save_manifest(
         # ``root`` (out-of-tree symlinked corpora, --include sources) keep
         # their absolute form so the manifest round-trips on the saving
         # machine even when not every entry can be portably encoded.
-        manifest = {_to_relative_for_storage(k, root): v for k, v in manifest.items()}
+        base = str(Path(root).resolve())
+        manifest = {_rel_key_fast(k, base, root): v for k, v in manifest.items()}
     Path(manifest_path).parent.mkdir(parents=True, exist_ok=True)
     Path(manifest_path).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
