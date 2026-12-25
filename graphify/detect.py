@@ -846,6 +846,33 @@ def _load_graphifyignore(root: Path) -> list[tuple[Path, str]]:
     return patterns
 
 
+_IGNORE_PREP: tuple[list, int, list] | None = None
+
+
+def _prepare_ignore_patterns(patterns: list[tuple[Path, str]]) -> list:
+    """Parse and compile ignore patterns once per pattern list, not per path.
+
+    Returns (anchor, negated, anchored, match) tuples; ``match`` is the compiled
+    fnmatch regex of the normcased pattern, equivalent to ``fnmatch.fnmatch``.
+    """
+    global _IGNORE_PREP
+    cached = _IGNORE_PREP
+    if cached is not None and cached[0] is patterns and cached[1] == len(patterns):
+        return cached[2]
+    out = []
+    for anchor, pattern in patterns:
+        negated = pattern.startswith("!")
+        raw = pattern[1:] if negated else pattern
+        anchored = raw.startswith("/")
+        p = raw.strip("/")
+        if not p:
+            continue
+        match = re.compile(fnmatch.translate(os.path.normcase(p))).match
+        out.append((anchor, negated, anchored, match))
+    _IGNORE_PREP = (patterns, len(patterns), out)
+    return out
+
+
 def _is_ignored(
     path: Path,
     root: Path,
@@ -869,53 +896,54 @@ def _is_ignored(
     if not patterns:
         return False
 
+    prepared = _prepare_ignore_patterns(patterns)
+
     def _eval(target: Path) -> bool:
         """Apply last-match-wins to a single target path."""
         if _cache is not None and target in _cache:
             return _cache[target]
-        def _matches(rel: str, p: str, anchored: bool) -> bool:
+        rels: dict[Path, str | None] = {}
+
+        def _rel(base: Path) -> str | None:
+            if base in rels:
+                return rels[base]
+            try:
+                r: str | None = str(target.relative_to(base)).replace(os.sep, "/")
+            except ValueError:
+                r = None
+            rels[base] = r
+            return r
+
+        def _matches(rel: str, match, anchored: bool) -> bool:
             if anchored:
-                return fnmatch.fnmatch(rel, p)
+                return match(os.path.normcase(rel)) is not None
+            if match(os.path.normcase(rel)) is not None:
+                return True
+            if match(os.path.normcase(target.name)) is not None:
+                return True
             parts = rel.split("/")
-            if fnmatch.fnmatch(rel, p):
-                return True
-            if fnmatch.fnmatch(target.name, p):
-                return True
             for i, part in enumerate(parts):
-                if fnmatch.fnmatch(part, p):
+                if match(os.path.normcase(part)) is not None:
                     return True
-                if fnmatch.fnmatch("/".join(parts[:i + 1]), p):
+                if match(os.path.normcase("/".join(parts[:i + 1]))) is not None:
                     return True
             return False
 
         result = False
-        for anchor, pattern in patterns:
-            negated = pattern.startswith("!")
-            raw = pattern[1:] if negated else pattern
-            anchored = raw.startswith("/")
-            p = raw.strip("/")
-            if not p:
-                continue
-
+        for anchor, negated, anchored, match in prepared:
             matched = False
             if anchored:
-                try:
-                    rel_anchor = str(target.relative_to(anchor)).replace(os.sep, "/")
-                    matched = _matches(rel_anchor, p, anchored=True)
-                except ValueError:
-                    pass
+                rel_anchor = _rel(anchor)
+                if rel_anchor is not None:
+                    matched = _matches(rel_anchor, match, anchored=True)
             else:
-                try:
-                    rel = str(target.relative_to(root)).replace(os.sep, "/")
-                    matched = _matches(rel, p, anchored=False)
-                except ValueError:
-                    pass
+                rel = _rel(root)
+                if rel is not None:
+                    matched = _matches(rel, match, anchored=False)
                 if not matched and anchor != root:
-                    try:
-                        rel_anchor = str(target.relative_to(anchor)).replace(os.sep, "/")
-                        matched = _matches(rel_anchor, p, anchored=False)
-                    except ValueError:
-                        pass
+                    rel_anchor = _rel(anchor)
+                    if rel_anchor is not None:
+                        matched = _matches(rel_anchor, match, anchored=False)
 
             if matched:
                 result = not negated  # last match wins; ! flips to un-ignore
@@ -1070,7 +1098,10 @@ def _auto_follow_symlinks(root: Path) -> bool:
     return False
 
 
-def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace: bool | None = None, extra_excludes: list[str] | None = None) -> dict:
+def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace: bool | None = None, extra_excludes: list[str] | None = None, count_corpus_words: bool = True) -> dict:
+    """Scan ``root``. ``count_corpus_words=False`` skips reading every file just to
+    count words (the word count only feeds the corpus-size warning, which an
+    AST-only run never uses); ``total_words`` is then 0 and ``warning`` is None."""
     root = root.resolve()
     if follow_symlinks is None:
         follow_symlinks = _auto_follow_symlinks(root)
@@ -1177,7 +1208,8 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     if _is_ignored(md_path, root, ignore_patterns, _cache=ignore_cache):
                         continue
                     files[ftype].append(str(md_path))
-                    total_words += count_words(md_path)
+                    if count_corpus_words:
+                        total_words += count_words(md_path)
                 else:
                     skipped_sensitive.append(str(p) + " [Google Workspace export produced no readable text]")
                 continue
@@ -1188,13 +1220,14 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     if _is_ignored(md_path, root, ignore_patterns, _cache=ignore_cache):
                         continue
                     files[ftype].append(str(md_path))
-                    total_words += count_words(md_path)
+                    if count_corpus_words:
+                        total_words += count_words(md_path)
                 else:
                     # Conversion failed (library not installed) - skip with note
                     skipped_sensitive.append(str(p) + " [office conversion failed - pip install graphifyy[office]]")
                 continue
             files[ftype].append(str(p))
-            if ftype != FileType.VIDEO:
+            if ftype != FileType.VIDEO and count_corpus_words:
                 total_words += count_words(p)
 
     for ftype in files:
@@ -1205,7 +1238,9 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
 
     # Determine warning - lower bound, upper bound, or sensitive files skipped
     warning: str | None = None
-    if not needs_graph:
+    if not count_corpus_words:
+        pass
+    elif not needs_graph:
         warning = (
             f"Corpus is ~{total_words:,} words - fits in a single context window. "
             f"You may not need a graph."
@@ -1407,6 +1442,7 @@ def detect_incremental(
     google_workspace: bool | None = None,
     kind: str = "semantic",
     extra_excludes: list[str] | None = None,
+    count_corpus_words: bool = True,
 ) -> dict:
     """Like detect(), but returns only new or modified files since the last run.
 
@@ -1431,7 +1467,7 @@ def detect_incremental(
     incremental runs. ``None`` (default) means auto-detect: ``True`` when ``root``
     contains at least one direct symlinked child, ``False`` otherwise.
     """
-    full = detect(root, follow_symlinks=follow_symlinks, google_workspace=google_workspace, extra_excludes=extra_excludes)
+    full = detect(root, follow_symlinks=follow_symlinks, google_workspace=google_workspace, extra_excludes=extra_excludes, count_corpus_words=count_corpus_words)
     # Pass ``root`` so a manifest written with relative keys (post-#777) is
     # re-anchored to the absolute form the rest of this function compares
     # against. Legacy absolute-keyed manifests pass through unchanged.
