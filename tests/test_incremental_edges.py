@@ -9,6 +9,7 @@ import pytest
 
 from graphify.build import dedupe_edges, dedupe_nodes
 from graphify.extract import extract
+from graphify.ids import make_id
 from graphify.incremental import note_sharers, relative_files, update_graph
 from graphify.py_modules import PyModules
 from graphify.resolve_state import STATE_KEY, STATE_NAME, ResolveState
@@ -208,6 +209,25 @@ def test_a_new_typescript_file_reaches_its_importers_however_they_spell_it(tmp_p
     assert not any(target.startswith("external_module") for _, target in p.edges("imports_from"))
     (p.root / file).unlink()
     assert "src/user.ts" in p.update(file)
+
+
+@pytest.mark.parametrize("top", ["", "src/"])
+@pytest.mark.parametrize("spelled", [".", "./", "./index", "./index.js", "..", "../", "../index", "../.."])
+def test_a_new_index_reaches_the_files_that_import_its_folder(tmp_path, spelled, top):
+    user = {"..": "a/", "../..": "a/b/"}.get(spelled.removesuffix("/").removesuffix("/index"), "") + "user.ts"
+    p = _Project(tmp_path, {
+        f"{top}{user}": f"import {{ lab }} from '{spelled}';\nexport function use() {{ return lab(); }}\n",
+        "other/far.ts": "export function far() { return 1; }\n",
+        **{f"other/pad{i}.py": f"def pad{i}():\n    return {i}\n" for i in range(4)},
+    })
+    index = f"{top}index.ts"
+    _write(p.root, {index: "export function lab() { return 1; }\n"})
+    resolved = p.update(index)  # compares with a full run
+    assert f"{top}{user}" in resolved and ("other/far.ts" in resolved) == (not top)
+    source = f"{top}{user}".removesuffix(".ts").replace("/", "_")
+    assert {target for s, target in p.edges("imports_from") if s == source} == {make_id(f"{top}index")}
+    (p.root / index).unlink()
+    assert f"{top}{user}" in p.update(index)
 
 
 def test_an_include_that_resolves_by_its_path_does_not_hang_on_other_files(tmp_path):

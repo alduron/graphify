@@ -323,14 +323,18 @@ def _affected_by_paths(changed: set[str], old_files: set[str], files: dict[str, 
             names.update(make_id(spelled + suffix) for suffix in ("", ".js", ".jsx"))
         if stem in ("index", "__init__"):
             names.add(make_id(folder.rpartition("/")[2]))
+        if stem == "index" and family_of(file) == "js":
+            # Imported as `.`, `./`, `..` or `../..`, which names nothing and only files below it can write.
+            below = folder + "/" if folder else ""
+            out |= {f for f in files if f.startswith(below) and family_of(f) == "js"}
     names.discard("")
     if not names:
         return out
     ends = tuple("_" + name for name in names)
     for e in edges:
         if e.get("relation") in ("imports", "imports_from", "re_exports", "references"):
-            target = str(e.get("target")).removesuffix("_index")
-            if target in names or target.endswith(ends):
+            target = str(e.get("target"))
+            if any(t in names or t.endswith(ends) for t in (target, target.removesuffix("_index"))):
                 out.add(str(e.get("source_file")))
     return out
 
