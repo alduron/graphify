@@ -224,8 +224,12 @@ def _affected_by_paths(changed: set[str], old_files: set[str], files: dict[str, 
         if (file in old_files) == (file in files):
             continue
         folder, _, name = file.rpartition("/")
-        stem = name.split(".")[0]
-        names.add(make_id(stem))
+        # `date.helper.ts` is imported as ./date.helper.ts, ./date.helper or, in ESM TypeScript, ./date.helper.js
+        stem, *suffixes = name.split(".")
+        names.update((make_id(stem), make_id(name)))
+        for end in range(len(suffixes)):
+            spelled = ".".join((stem, *suffixes[:end]))
+            names.update(make_id(spelled + suffix) for suffix in ("", ".js", ".jsx"))
         if stem in ("index", "__init__"):
             names.add(make_id(folder.rpartition("/")[2]))
     names.discard("")

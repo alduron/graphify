@@ -181,6 +181,31 @@ def test_a_new_module_reaches_the_files_that_import_it_already(tmp_path):
     assert ("tests_conftest", "src_pkg_diag") in p.edges("imports_from")
 
 
+@pytest.mark.parametrize("spelled,file", [
+    ("./types", "src/types.ts"),
+    ("./types.js", "src/types.ts"),
+    ("./types.jsx", "src/types.tsx"),
+    ("./types.mjs", "src/types.mjs"),
+    ("./types.ts", "src/types.ts"),
+    ("./date.helper", "src/date.helper.ts"),
+    ("./date.helper.js", "src/date.helper.ts"),
+    ("./store.svelte", "src/store.svelte.ts"),
+    ("./lib", "src/lib/index.ts"),
+    ("./lib/index.js", "src/lib/index.ts"),
+])
+def test_a_new_typescript_file_reaches_its_importers_however_they_spell_it(tmp_path, spelled, file):
+    p = _Project(tmp_path, {
+        "src/user.ts": f"import {{ T }} from '{spelled}';\nexport function use(t: T) {{ return t; }}\n",
+        **{f"src/pad{i}.ts": f"export function pad{i}() {{ return {i}; }}\n" for i in range(4)},
+    })
+    assert all(target.startswith("external_module") for _, target in p.edges("imports_from"))
+    _write(p.root, {file: "export interface T { a: number }\n"})
+    assert p.update(file) == {file, "src/user.ts"}
+    assert not any(target.startswith("external_module") for _, target in p.edges("imports_from"))
+    (p.root / file).unlink()
+    assert "src/user.ts" in p.update(file)
+
+
 def test_an_include_that_resolves_by_its_path_does_not_hang_on_other_files(tmp_path):
     p = _Project(tmp_path, {
         "Source/Game/Interaction/Target.h": "class Target { public: void Use(); };\n",
