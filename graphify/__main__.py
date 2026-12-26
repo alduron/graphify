@@ -4910,7 +4910,9 @@ def main() -> None:
                 merged.update(horizon)
             if resolve_state is not None:
                 from graphify.graph_text import write_graph
+                from graphify.cache import ParsedAside
                 resolve_state.save(graphify_out, write_graph(graph_json_path, merged))
+                ParsedAside.forget(out_root)
             else:
                 graph_json_path.write_text(
                     json.dumps(merged, indent=2), encoding="utf-8"

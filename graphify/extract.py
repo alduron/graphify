@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .cache import load_cached, save_cached
+from .cache import ParsedAside, load_cached, save_cached
+from . import named_imports
+from .named_imports import external_module_id as _external_module_id
 from .py_modules import PyModules
 from .resolve_state import Index, Reads, ResolverRun, ResolveState, bare_label, family_of
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
@@ -1438,14 +1440,6 @@ def _relative_module_id(str_path: str, module_name: str, dots: int) -> str:
     return _make_id(str(base / ((module_name.replace(".", "/") + ".py") if module_name else "__init__.py")))
 
 
-def _external_module_id(name: str) -> str:
-    """The import target for a module that is not (or not yet known to be) a file of the project.
-
-    No symbol has this id. The bare name would be the id of any symbol called that: `import json` must
-    not point at a project symbol named json."""
-    return _make_id("external_module", name)
-
-
 def _resolve_js_import_target(raw: str, str_path: str) -> "tuple[str, Path | None] | None":
     """Resolve a JS/TS import path string to (target_nid, resolved_path).
 
@@ -1645,6 +1639,7 @@ def _import_java(node, source: bytes, file_nid: str, stem: str, edges: list, str
                 edges.append({
                     "source": file_nid,
                     "target": tgt_nid,
+                    "import_path": path_str,
                     "relation": "imports",
                     "context": "import",
                     "confidence": "EXTRACTED",
@@ -1673,29 +1668,16 @@ def _import_c(node, source: bytes, file_nid: str, stem: str, edges: list, str_pa
     for child in node.children:
         if child.type in ("string_literal", "system_lib_string", "string"):
             raw = _read_text(child, source).strip('"<> ')
+            system = child.type == "system_lib_string"
             # Quoted includes: try to resolve to a real file so the target ID
             # matches the node ID _extract_generic creates for that file.
-            if child.type != "system_lib_string":
-                resolved = _resolve_c_include_path(raw, str_path)
-                if resolved is not None:
-                    tgt_nid = _make_id(str(resolved))
-                    edges.append({
-                        "source": file_nid,
-                        "target": tgt_nid,
-                        "relation": "imports",
-                        "context": "import",
-                        "confidence": "EXTRACTED",
-                        "source_file": str_path,
-                        "source_location": f"L{node.start_point[0] + 1}",
-                        "weight": 1.0,
-                    })
-                    break
+            resolved = None if system else _resolve_c_include_path(raw, str_path)
             module_name = raw.split("/")[-1].split(".")[0]
             if module_name:
-                tgt_nid = _make_id(module_name)
                 edges.append({
                     "source": file_nid,
-                    "target": tgt_nid,
+                    "target": _make_id(str(resolved)) if resolved is not None else _make_id(module_name),
+                    "import_path": f"<{raw}>" if system else raw,
                     "relation": "imports",
                     "context": "import",
                     "confidence": "EXTRACTED",
@@ -1716,6 +1698,7 @@ def _import_csharp(node, source: bytes, file_nid: str, stem: str, edges: list, s
                 edges.append({
                     "source": file_nid,
                     "target": tgt_nid,
+                    "import_path": raw,
                     "relation": "imports",
                     "context": "import",
                     "confidence": "EXTRACTED",
@@ -1736,6 +1719,7 @@ def _import_kotlin(node, source: bytes, file_nid: str, stem: str, edges: list, s
             edges.append({
                 "source": file_nid,
                 "target": tgt_nid,
+                "import_path": raw,
                 "relation": "imports",
                 "context": "import",
                 "confidence": "EXTRACTED",
@@ -1752,6 +1736,7 @@ def _import_kotlin(node, source: bytes, file_nid: str, stem: str, edges: list, s
             edges.append({
                 "source": file_nid,
                 "target": tgt_nid,
+                "import_path": raw,
                 "relation": "imports",
                 "context": "import",
                 "confidence": "EXTRACTED",
@@ -1772,6 +1757,7 @@ def _import_scala(node, source: bytes, file_nid: str, stem: str, edges: list, st
                 edges.append({
                     "source": file_nid,
                     "target": tgt_nid,
+                    "import_path": raw.strip("{} "),
                     "relation": "imports",
                     "context": "import",
                     "confidence": "EXTRACTED",
@@ -1792,6 +1778,7 @@ def _import_php(node, source: bytes, file_nid: str, stem: str, edges: list, str_
                 edges.append({
                     "source": file_nid,
                     "target": tgt_nid,
+                    "import_path": raw,
                     "relation": "imports",
                     "context": "import",
                     "confidence": "EXTRACTED",
@@ -8736,6 +8723,7 @@ def extract_rust(path: Path) -> dict:
                 if module_name:
                     tgt_nid = _make_id(module_name)
                     add_edge(file_nid, tgt_nid, "imports_from", node.start_point[0] + 1, context="import")
+                    edges[-1]["import_path"] = clean
             return
 
         for child in node.children:
@@ -9326,7 +9314,7 @@ def _keep_memos_for(root: Path) -> None:
 
 _SOURCE_BYTES: dict[Path, bytes] = {}
 _SOURCE_BYTES_MAX_FILE = 2 << 20
-_SOURCE_BYTES_MAX_TOTAL = 384 << 20
+_SOURCE_BYTES_MAX_TOTAL = 128 << 20
 
 
 def _read_source(path: Path) -> bytes:
@@ -9347,7 +9335,7 @@ def _prefetch_files(paths: list[Path], workers: int = 16) -> None:
 
     The first open of a fresh file is slow on Windows (scanner, cold metadata) but opens overlap well,
     so doing them in parallel turns minutes of serial waits into seconds. Files up to 2 MB are kept
-    (384 MB in all) for the post-parse passes, which would otherwise open every file again one by one;
+    (128 MB in all) for the post-parse passes, which would otherwise open every file again one by one;
     the bytes are identical to a fresh read, so extraction output cannot change. Cleared per run.
     """
     _SOURCE_BYTES.clear()
@@ -9534,7 +9522,7 @@ def _is_type_like_definition(node: dict) -> bool:
 
 
 def _rewire_unique_stub_nodes(
-    nodes: list[dict], edges: list[dict], reads: Reads, foreign: dict[tuple[str, str], int]
+    nodes: list[dict], edges: list[dict], reads: Reads, foreign: set[tuple[str, str]]
 ) -> None:
     """Map unresolved no-source stubs to a unique real definition with the same label.
 
@@ -9662,10 +9650,10 @@ class _SymbolResolutionFacts:
     # (importing source_file, target id the extractor gave the module) -> id of what it is in the project:
     # a file, or the entry of package.json that declares the package.
     module_ids: dict[tuple[str, str], str] = field(default_factory=dict)
-    # (source_file, local name) -> line, of names imported from a module that is certainly not the project's.
-    foreign: dict[tuple[str, str], int] = field(default_factory=dict)
+    # (source_file, local name) of names imported from a module that is certainly not the project's.
+    foreign: set[tuple[str, str]] = field(default_factory=set)
     # The same for names used as members of such a module: `Queue` of `import queue` and `queue.Queue`.
-    foreign_members: dict[tuple[str, str], int] = field(default_factory=dict)
+    foreign_members: set[tuple[str, str]] = field(default_factory=set)
 
 
 @dataclass
@@ -10352,15 +10340,13 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], root: Path, facts: _S
     if not js_paths:
         return
 
-    trees: dict[Path, tuple[bytes, object]] = {}
-
+    # One file at a time, start to end: the syntax trees of a whole project take gigabytes.
     for path in js_paths:
         resolved_path = _rp(path)
         parsed = _parse_js_tree(path)
         if parsed is None:
             continue
         source, root_node = parsed
-        trees[resolved_path] = parsed
 
         for node in _walk_js_tree(root_node):
             if node.type == "export_statement":
@@ -10408,13 +10394,6 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], root: Path, facts: _S
                 facts.aliases.append(
                     _SymbolAliasFact(path, alias, target, node.start_point[0] + 1)
                 )
-
-    for path in js_paths:
-        resolved_path = _rp(path)
-        parsed = trees.get(resolved_path)
-        if parsed is None:
-            continue
-        source, root_node = parsed
 
         for node in _walk_js_tree(root_node):
             if node.type != "export_statement":
@@ -10485,12 +10464,6 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], root: Path, facts: _S
                     )
                 )
 
-    for path in js_paths:
-        resolved_path = _rp(path)
-        parsed = trees.get(resolved_path)
-        if parsed is None:
-            continue
-        source, root_node = parsed
         for source_id, body in _js_top_level_function_bodies(path, root_node, source):
             for node in _walk_js_tree(body):
                 imported_name = _js_call_identifier(node, source)
@@ -10507,12 +10480,6 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], root: Path, facts: _S
                     )
                 )
 
-    for path in js_paths:
-        resolved_path = _rp(path)
-        parsed = trees.get(resolved_path)
-        if parsed is None:
-            continue
-        source, root_node = parsed
         stem = _file_stem(path)
         for node in _walk_js_tree(root_node):
             if node.type not in (
@@ -10856,16 +10823,14 @@ def _collect_python_symbol_resolution_facts(
         file = _find_python_module(modules, reads, _rel(path, root), module_name, level)
         return None if file is None else root / file
 
-    trees: dict[Path, tuple[bytes, object]] = {}
-    for path in py_paths:
+    for path in py_paths:  # one tree at a time, as for JS above
         parsed = _parse_python_tree(path)
         if parsed is None:
             continue
         source, root_node = parsed
-        trees[_rp(path)] = parsed
         str_path = str(path)
         reads.of(str_path)
-        foreign_modules: dict[str, int] = {}
+        foreign_modules: set[str] = set()
         qualified: set[tuple[str, str]] = set()
 
         for node in _walk_python_tree(root_node):
@@ -10887,8 +10852,9 @@ def _collect_python_symbol_resolution_facts(
                     reads.note("module name", name.partition(".")[0])
                     if modules.is_foreign(name):
                         alias = child.child_by_field_name("alias")
-                        bound = _read_text(alias, source) if alias is not None else name.partition(".")[0]
-                        foreign_modules[bound] = node.start_point[0] + 1
+                        foreign_modules.add(
+                            _read_text(alias, source) if alias is not None else name.partition(".")[0]
+                        )
                 continue
             if node.type != "import_from_statement":
                 continue
@@ -10914,7 +10880,7 @@ def _collect_python_symbol_resolution_facts(
                 if target_path is None:
                     reads.note("module name", module_name.partition(".")[0])
                     if not level and modules.is_foreign(module_name):
-                        facts.foreign[(str_path, local_name)] = line
+                        facts.foreign.add((str_path, local_name))
                     continue
                 facts.imports.append(
                     _SymbolImportFact(path, local_name, target_path, imported_name, line)
@@ -10929,15 +10895,8 @@ def _collect_python_symbol_resolution_facts(
                             target_name=imported_name,
                         )
                     )
-        facts.foreign_members.update(
-            ((str_path, name), foreign_modules[holder]) for holder, name in qualified if holder in foreign_modules
-        )
+        facts.foreign_members.update((str_path, name) for holder, name in qualified if holder in foreign_modules)
 
-    for path in py_paths:
-        parsed = trees.get(_rp(path))
-        if parsed is None:
-            continue
-        source, root_node = parsed
         for source_id, body in _python_top_level_function_bodies(path, root_node, source):
             for node in _walk_python_tree(body):
                 imported_name = _python_call_identifier(node, source)
@@ -10963,7 +10922,7 @@ def _augment_symbol_resolution_edges(
     modules: PyModules,
     reads: Reads,
     around: Surroundings,
-) -> tuple[dict[str, dict], dict[tuple[str, str], int], dict[tuple[str, str], int]]:
+) -> tuple[dict[str, dict], set[tuple[str, str]], set[tuple[str, str]]]:
     """Returns the re-export facts per file (see ``_apply_symbol_resolution_facts``), the names that files
     import from outside the project, and those plus the ones they use as members of outside modules."""
     facts = _SymbolResolutionFacts()
@@ -10972,11 +10931,7 @@ def _augment_symbol_resolution_edges(
     tables = _apply_symbol_resolution_facts(paths, nodes, edges, root, facts, reads, around)
     # `try: from ours import x / except ImportError: from theirs import x` still means ours.
     ours = {(str(i.file_path), i.local_name) for i in facts.imports}
-    foreign, foreign_types = (
-        {name: line for name, line in names.items() if name not in ours}
-        for names in (facts.foreign, {**facts.foreign_members, **facts.foreign})
-    )
-    return tables, foreign, foreign_types
+    return tables, facts.foreign - ours, (facts.foreign | facts.foreign_members) - ours
 
 
 def _resolve_cross_file_imports(
@@ -11224,8 +11179,10 @@ def _resolve_cross_file_java_imports(
     # Pass 2: resolve imports to real node IDs
     new_edges: list[dict] = []
     seen_pairs: set[tuple[str, str]] = set()
-    for path in paths:
-        file_nid = _make_id(str(path))
+    for path, file_result in zip(paths, per_file):
+        file_nid = next((n["id"] for n in file_result.get("nodes", []) if n.get("label") == path.name), None)
+        if file_nid is None:
+            continue
         try:
             source = _read_source(path)
             tree = parser.parse(source)
@@ -11246,6 +11203,8 @@ def _resolve_cross_file_java_imports(
                 last = parts[-1]
                 if last and last[0].islower() and len(parts) >= 2:
                     last = parts[-2]
+                if named_imports.is_outside("jvm", parts[0]):
+                    return
                 at_line = n.start_point[0] + 1
                 for tgt_nid in name_to_ids.get(last, []):
                     if tgt_nid == file_nid:
@@ -12589,6 +12548,7 @@ def extract_objc(path: Path) -> dict:
                     if module:
                         tgt_nid = _make_id(module)
                         add_edge(file_nid, tgt_nid, "imports", line, context="import")
+                        edges[-1]["import_path"] = f"<{raw}>"
                 elif child.type == "string_literal":
                     # recurse into string_literal to find string_content
                     for sub in child.children:
@@ -12600,12 +12560,11 @@ def extract_objc(path: Path) -> dict:
                             # _disambiguate_colliding_node_ids when a .h/.m pair exists,
                             # so the edge dangled and was dropped (#1475).
                             resolved = _resolve_c_include_path(raw, str_path)
-                            if resolved is not None:
-                                add_edge(file_nid, _make_id(str(resolved)), "imports", line, context="import")
-                            else:
-                                module = raw.split("/")[-1].replace(".h", "")
-                                if module:
-                                    add_edge(file_nid, _make_id(module), "imports", line, context="import")
+                            module = raw.split("/")[-1].replace(".h", "")
+                            if module:
+                                tgt_nid = _make_id(module) if resolved is None else _make_id(str(resolved))
+                                add_edge(file_nid, tgt_nid, "imports", line, context="import")
+                                edges[-1]["import_path"] = raw
             return
 
         if t == "module_import":
@@ -16338,6 +16297,7 @@ def _extract_parallel(
     effective_root: Path,
     max_workers: int | None,
     total_files: int,
+    aside: ParsedAside | None = None,
 ) -> bool:
     """Extract uncached files in parallel using ProcessPoolExecutor.
 
@@ -16389,6 +16349,9 @@ def _extract_parallel(
                 try:
                     idx, result = future.result()
                     per_file[idx] = result
+                    path = uncached_work[futures[future]][1]
+                    if aside is not None and path.suffix in _JS_CACHE_BYPASS_SUFFIXES:
+                        aside.save(path, result)
                 except concurrent.futures.process.BrokenProcessPool:
                     # A dead pool must reach the sequential fallback below,
                     # not be logged per file and dropped.
@@ -16436,6 +16399,7 @@ def _extract_sequential(
     per_file: list[dict | None],
     effective_root: Path,
     total_files: int,
+    aside: ParsedAside | None = None,
 ) -> None:
     """Extract uncached files sequentially (fallback for small batches)."""
     _PROGRESS_INTERVAL = 100
@@ -16457,6 +16421,8 @@ def _extract_sequential(
         result = _safe_extract_with_xaml_root(extractor, path, effective_root)
         if not bypass_cache and "error" not in result:
             save_cached(path, result, effective_root)
+        elif aside is not None and bypass_cache:
+            aside.save(path, result)
         per_file[idx] = result
     if total_files >= _PROGRESS_INTERVAL:
         print(f"  AST extraction: {total_files}/{total_files} files (100%)", flush=True)
@@ -16595,6 +16561,10 @@ def _extract_impl(
     # Phase 1: separate cached hits from uncached work
     per_file: list[dict | None] = [None] * total
     uncached_work: list[tuple[int, Path]] = []
+    # A full run that will leave a state for updates also leaves, while it runs, what it has parsed.
+    aside = None
+    if record is not None and not around.files and total >= 100:
+        aside = ParsedAside(effective_root, _world(paths, root))
 
     for i, path in enumerate(paths):
         if parsed is not None and path in parsed:
@@ -16609,6 +16579,10 @@ def _extract_impl(
             if cached is not None:
                 per_file[i] = cached
                 continue
+        elif aside is not None:
+            per_file[i] = aside.load(path)
+            if per_file[i] is not None:
+                continue
         uncached_work.append((i, path))
 
     # Phase 2: extract uncached files (parallel or sequential)
@@ -16616,10 +16590,10 @@ def _extract_impl(
         ran_parallel = False
         if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
             ran_parallel = _extract_parallel(
-                uncached_work, per_file, effective_root, max_workers, total
+                uncached_work, per_file, effective_root, max_workers, total, *((aside,) if aside else ())
             )
         if not ran_parallel:
-            _extract_sequential(uncached_work, per_file, effective_root, total)
+            _extract_sequential(uncached_work, per_file, effective_root, total, aside)
 
     # Fill any remaining None slots (shouldn't happen, but defensive)
     for i in range(total):
@@ -16638,6 +16612,15 @@ def _extract_impl(
         all_nodes.extend(result.get("nodes", []))
         all_edges.extend(result.get("edges", []))
         all_raw_calls.extend(result.get("raw_calls", []))
+
+    root_prefix = _make_id(str(root)) + "_"
+    pending_imports = [
+        pending
+        for path, result in zip(paths, per_file)
+        for pending in named_imports.bare_imports(
+            str(path), result.get("edges", []), {n.get("id") for n in result.get("nodes", [])}, root_prefix
+        )
+    ]
 
     reads = Reads()
     modules = PyModules(
@@ -16768,6 +16751,7 @@ def _extract_impl(
     )
     for n, final_id in around.final_ids:
         n["id"] = final_id
+    _resolve_bare_imports(pending_imports, paths, all_nodes, root, around, reads)
     _rewire_unique_stub_nodes(all_nodes, all_edges, reads, foreign_types)
 
     # Add cross-file class-level edges (Python only - uses Python parser internally)
@@ -16830,10 +16814,8 @@ def _extract_impl(
                 mentions.setdefault(n["id"], set()).add(_rel(path, root))
     label_to_nids: dict[tuple[str, str], list[str]] = {}
     mentioned_to_nids: dict[tuple[str, str], set[str]] = {}
-    own_mentions: dict[tuple[str, str], str] = {}
     for n in all_nodes:
-        name = bare_label(n.get("label", ""))
-        normalised = name.lower()
+        normalised = bare_label(n.get("label", "")).lower()
         if n.get("file_type") == "rationale" or not normalised:
             continue
         if n.get("source_file"):
@@ -16841,22 +16823,6 @@ def _extract_impl(
         else:
             for file in mentions.get(n["id"], ()):
                 mentioned_to_nids.setdefault((family_of(file), normalised), set()).add(n["id"])
-                own_mentions[(file, name)] = n["id"]
-    # `from datetime import datetime` imports the very name the file mentions elsewhere as a type, and
-    # `import ast` the one it mentions as `ast.AST`.
-    for (source_file, name), line in foreign_types.items():
-        nid = own_mentions.get((_rel(source_file, root), name))
-        if nid is not None:
-            all_edges.append({
-                "source": _file_node_id(Path(_rel(source_file, root))),
-                "target": nid,
-                "relation": "imports",
-                "context": "import",
-                "confidence": "EXTRACTED",
-                "source_file": source_file,
-                "source_location": f"L{line}",
-                "weight": 1.0,
-            })
     for key, nids in mentioned_to_nids.items():
         label_to_nids.setdefault(key, sorted(nids))
     label_to_nids = Index(label_to_nids, reads, "name")
@@ -17065,6 +17031,38 @@ def _extract_impl(
         "input_tokens": 0,
         "output_tokens": 0,
     }
+
+
+def _world(paths: list[Path], root: Path) -> str:
+    """A name for the set of project files and the settings that decide what a JS/TS import means."""
+    digest = hashlib.sha1("\n".join(sorted(_rel(p, root) for p in paths)).encode("utf-8", "surrogatepass"))
+    settings = {p for p in paths if p.suffix == ".json" or p.name == "pnpm-workspace.yaml"}
+    settings.update(folder / "tsconfig.json" for folder in (root, *root.parents))
+    for path in sorted(settings):
+        try:
+            digest.update(hashlib.sha1(path.read_bytes()).digest())
+        except OSError:
+            digest.update(b"-")
+    return digest.hexdigest()[:16]
+
+
+def _resolve_bare_imports(
+    pending: list[tuple[dict, str]], paths: list[Path], nodes: list[dict], root: Path, around: Surroundings, reads: Reads
+) -> None:
+    if not pending:
+        return
+    file_ids: dict[str, str] = {}
+    types: dict[tuple[str, str], list[str]] = {}
+    for n in nodes:
+        source_file = n.get("source_file")
+        if not source_file:
+            continue
+        if n.get("label") == os.path.basename(source_file):
+            file_ids.setdefault(_rel(source_file, root), n["id"])
+        elif _is_type_like_definition(n):
+            types.setdefault((family_of(source_file), _node_label_key(n)), []).append(n["id"])
+    c_files = [f for f in (*(_rel(p, root) for p in paths), *around.files) if family_of(f) == "c"]
+    named_imports.resolve(pending, lambda f: _rel(f, root), c_files, file_ids, types, reads)
 
 
 def _strip_root_prefix(nodes: list[dict], edges: list[dict], root: Path) -> None:

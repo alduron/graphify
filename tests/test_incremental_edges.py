@@ -174,6 +174,32 @@ def test_rename_and_delete(tmp_path):
     assert p.edges("calls") == set()
 
 
+def test_a_new_module_reaches_the_files_that_import_it_already(tmp_path):
+    p = _Project(tmp_path, {"src/pkg/__init__.py": "", "tests/conftest.py": "from pkg import diag\n"})
+    _write(p.root, {"src/pkg/diag.py": "def f():\n    pass\n"})
+    assert "tests/conftest.py" in p.update("src/pkg/diag.py")
+    assert ("tests_conftest", "src_pkg_diag") in p.edges("imports_from")
+
+
+def test_an_include_that_resolves_by_its_path_does_not_hang_on_other_files(tmp_path):
+    p = _Project(tmp_path, {
+        "Source/Game/Interaction/Target.h": "class Target { public: void Use(); };\n",
+        "Source/Other/Target.h": "class Other {};\n",
+        "Source/Game/Holder.h": "class Holder { Target* t; };\n",
+        "Source/Game/Extra.h": "int extra();\n",
+        "Source/Game/Tasks/Task.cpp": '#include "Interaction/Target.h"\n#include "Vendor/Holder.h"\n#include <string>\n#include "Extra.h"\nvoid Go() {}\n',
+    })
+    edges = p.edges("imports")
+    assert ("source_game_tasks_task", "source_game_interaction_target") in edges
+    assert ("source_game_tasks_task", "external_module_vendor_holder_h") in edges
+    (p.root / "Source/Game/Extra.h").unlink()
+    p.update("Source/Game/Extra.h")
+    assert ("source_game_tasks_task", "source_game_interaction_target") in p.edges("imports")
+    _write(p.root, {"Plugins/Vendor/Holder.h": "class V {};\n"})
+    assert "Source/Game/Tasks/Task.cpp" in p.update("Plugins/Vendor/Holder.h")
+    assert ("source_game_tasks_task", "plugins_vendor_holder") in p.edges("imports")
+
+
 def test_cpp_header_and_definition_apart(tmp_path):
     p = _Project(tmp_path, {
         "Gun.h": "class Gun { public: void Fire(); };\n",
@@ -291,6 +317,38 @@ def test_an_update_without_its_state_resolves_everything(built, damage, capsys):
     assert _has_the_edges(_graph(options))
 
 
+def test_a_killed_full_run_goes_on_where_it_stopped(tmp_path, monkeypatch):
+    from graphify import extract as extract_mod
+
+    root = tmp_path / "proj"
+    _write(root, {f"src/f{i}.ts": f"import {{ g{i + 1} }} from './f{i + 1}';\nexport function g{i}() {{ return g{i + 1}(); }}\n" for i in range(119)})
+    options = {"no_cluster": True, "out_dir": tmp_path / "out", "acquire_lock": False}
+    real = extract_mod._safe_extract_with_xaml_root
+    done = []
+
+    class Killed(BaseException):
+        pass
+
+    def parse(extractor, path, folder, limit=80):
+        if len(done) == limit:
+            raise Killed
+        done.append(path.name)
+        return real(extractor, path, folder)
+
+    monkeypatch.setattr(extract_mod, "_PARALLEL_THRESHOLD", 10**6)
+    monkeypatch.setattr(extract_mod, "_safe_extract_with_xaml_root", parse)
+    with pytest.raises(Killed):
+        _rebuild_code(root, **options)
+    assert len(done) == 80
+    monkeypatch.setattr(extract_mod, "_safe_extract_with_xaml_root", lambda *a: parse(*a, limit=-1))
+    assert _rebuild_code(root, **options)
+    assert len(done) == 119, "nothing is parsed twice"
+    cold = {**options, "out_dir": tmp_path / "cold"}
+    assert _rebuild_code(root, **cold)
+    assert _content(_graph(options)) == _content(_graph(cold))
+    assert not list((tmp_path / "out").rglob("unfinished-*"))
+
+
 def test_an_update_keeps_what_another_program_added(built):
     """The aethergraph cli puts its own edges under `links` beside the `edges` of `graphify extract`, and may
     fill in the source of a name the project only mentions."""
@@ -342,6 +400,23 @@ def test_a_library_import_ties_to_no_project_symbol(tmp_path):
     assert not any(relation == "calls" for _, _, relation in edges)
 
 
+@pytest.mark.parametrize("name, code, ours, theirs", [
+    ("Two.java", "package b;\nimport a.One;\nimport java.util.List;\nclass Two { }\n", "import a.One", "java_util_list"),
+    ("Two.php", "<?php\nuse A\\One;\nuse Vendor\\Thing;\nclass Two { }\n", "use A\\One", "vendor_thing"),
+    ("two.rs", "use crate::a::One;\nuse std::collections::List;\nstruct Two;\n", "use crate::a::One", "std_collections_list"),
+    ("Two.cs", "using System.Collections;\nclass Two { }\n", None, "system_collections"),
+])
+def test_library_imports_of_other_languages_tie_to_nothing(tmp_path, name, code, ours, theirs):
+    suffix = name[name.index("."):]
+    kind = {".php": "<?php\nclass {0} {{ }}\n", ".rs": "pub struct {0};\n"}.get(suffix, "class {0} {{ }}\n")
+    edges, ids = _extracted(tmp_path, {
+        name: code, **{f"a/{c}{suffix}": kind.format(c) for c in ("One", "List", "Collections")},
+    })
+    targets = {t for s, t, r in edges if r in ("imports", "imports_from") and s == "two"}
+    assert f"external_module_{theirs}" in targets
+    assert {t for t in targets if t in ids} == ({"a_one_one"} if ours else set())
+
+
 def test_names_do_not_cross_languages(tmp_path):
     edges, _ = _extracted(tmp_path, {
         "types.ts": "export interface Response { ok: boolean }\nexport function handler() { return 1; }\n",
@@ -357,7 +432,7 @@ def test_a_name_the_project_only_mentions_can_be_called(tmp_path):
     assert ("a_make", "ordereddict", "calls") in edges
 
 
-def test_an_outside_type_stays_outside_and_counts_as_imported(tmp_path):
+def test_an_outside_type_stays_outside(tmp_path):
     edges, ids = _extracted(tmp_path, {
         "ours.py": "class Queue:\n    pass\n\n\nclass Path:\n    def cwd(self):\n        return 1\n",
         "use.py": "import queue\nfrom pathlib import Path\n\n\ndef go(q: queue.Queue, p: Path):\n    Path()\n    return Path.cwd()\n",
@@ -365,7 +440,8 @@ def test_an_outside_type_stays_outside_and_counts_as_imported(tmp_path):
     })
     from_use = {(t, r) for s, t, r in edges if s in ("use", "use_go")}
     assert not {t for t, _ in from_use if t.startswith("ours")}
-    assert {t.rpartition("_")[2] for t, r in from_use if r == "imports" and not t.startswith("external_module")} == {"queue", "path"}
+    # An import edge to `Path` itself would make every such name a symbol of its own in the aethergraph cli.
+    assert {t for t, r in from_use if r in ("imports", "imports_from")} == {"external_module_queue", "external_module_pathlib"}
     assert ("mine_go", "ours_path_cwd", "calls") in edges
 
 

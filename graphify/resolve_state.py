@@ -101,8 +101,8 @@ class ResolverRun:
     reads: Reads
     modules: PyModules
     root: Path
-    #: (source file, local name) -> line of names imported from outside the project: they mean nothing in it
-    foreign: dict[tuple[str, str], int]
+    #: (source file, local name) of names imported from outside the project: they mean nothing in it
+    foreign: set[tuple[str, str]]
 
 
 def bare_label(label: object) -> str:
@@ -134,6 +134,8 @@ def offers(
             add(file, "module", key.rpartition("/")[2])
             for name in key.split("/"):
                 add("", "module name", name)
+        elif family_of(file) == "c":
+            add(file, "include", file.rpartition("/")[2].lower())
     contained: set[str] = set()
     for e in edges:
         file = e.get("source_file")

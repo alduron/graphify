@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 # Single source of truth in graphify.paths (#1423); re-exported as _GRAPHIFY_OUT.
@@ -422,6 +423,21 @@ def _topology_from_graph(G) -> dict:
     return data
 
 
+def _needed_by_a_full_run(graph: dict, code_files: Collection[str]) -> dict:
+    """``graph`` without what a full run makes anew: of an AST node only what tells whether it was lost, and
+    no edges of ``code_files`` (relative names). The whole of it would lie in memory during the run."""
+    from graphify.incremental import graph_edges
+
+    return {
+        **{k: v for k, v in graph.items() if k not in ("nodes", "edges", "links")},
+        "nodes": [
+            {key: n[key] for key in ("id", "source_file", "_origin") if key in n} if n.get("_origin") == "ast" else n
+            for n in graph.get("nodes", [])
+        ],
+        "links": [e for e in graph_edges(graph) if e.get("source_file") not in code_files],
+    } if graph else {}
+
+
 def _check_shrink(
     force: bool,
     existing_data: dict,
@@ -606,6 +622,7 @@ def _rebuild_code(
         from graphify.analyze import god_nodes, surprising_connections, suggest_questions
         from graphify.report import generate
         from graphify.export import to_json, to_html
+        from graphify.cache import ParsedAside
         from graphify.incremental import graph_edges, note_sharers, relative_files, update_graph
         from graphify.graph_text import OldGraph, write_graph
         from graphify.resolve_state import STATE_KEY, ResolveState
@@ -733,7 +750,12 @@ def _rebuild_code(
                 )
             if update is None:
                 print(f"[graphify watch] Resolving all {len(code_files)} files.")
-                changed_paths = None
+        # Compared at the end only when this run may find nothing to change; not after a fallback.
+        compare_with_existing = changed_paths is None or update is not None
+        if no_cluster and update is None:
+            existing_graph_data = _needed_by_a_full_run(
+                existing_graph_data, relative_files(code_files, watch_root).keys()
+            )
         if update is not None:
             resolve_state = update.state
             result = {"nodes": update.nodes, "edges": update.edges, "hyperedges": existing_graph_data.get("hyperedges", []),
@@ -759,7 +781,7 @@ def _rebuild_code(
             try:
                 existing = existing_graph_data
                 new_ast_ids = {n["id"] for n in result["nodes"]}
-                existing_pristine = _relativize_source_files(existing, project_root) == 0
+                existing_pristine = _relativize_source_files(existing, project_root) == 0 and not no_cluster
                 evict_sources: set[str] = set(deleted_paths)
                 # Reconcile against current code files to evict nodes from files deleted
                 # since the last run (#1007).
@@ -885,7 +907,7 @@ def _rebuild_code(
                 "links": result["edges"],
             }
             same_graph = False
-            if existing_graph.exists():
+            if compare_with_existing and existing_graph.exists():
                 try:
                     check_graph_file_size_cap(existing_graph)
                     if existing_pristine and existing_graph_data:
@@ -912,6 +934,7 @@ def _rebuild_code(
                     if update is not None and update.kept_objects else None,
                 )
             resolve_state.save(out, graph_name)
+            ParsedAside.forget(ast_cache_root)
 
             _save_ast_manifest(detected["files"])
 

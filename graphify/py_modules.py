@@ -77,7 +77,7 @@ class PyModules:
         if above:
             root = max(above, key=len)
         else:
-            closeness = {r: _shared_folders(r, here) for r in roots}
+            closeness = {r: shared_folders(r, here) for r in roots}
             best = max(closeness.values())
             nearest = [r for r in roots if closeness[r] == best]
             if len(nearest) != 1:
@@ -86,7 +86,8 @@ class PyModules:
         return self._file_of[f"{root}/{module}" if root else module]
 
 
-def _shared_folders(a: str, b: str) -> int:
+def shared_folders(a: str, b: str) -> int:
+    """How many leading folders two paths have in common."""
     n = 0
     for x, y in zip(a.split("/"), b.split("/")):
         if x != y:

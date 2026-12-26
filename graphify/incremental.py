@@ -74,7 +74,7 @@ def update_graph(
             reparse=frozenset(files[f] for f in importers & files.keys()),
         )
         node_of = {str(n.get("id")): n for n in result["nodes"]}
-        before = offers(todo, old.nodes, old.edges, old.node_of.get, state.tables, state.mentions)
+        before = offers(todo & old_files, old.nodes, old.edges, old.node_of.get, state.tables, state.mentions)
         after = offers(
             now, result["nodes"], result["edges"], lambda nid: node_of.get(nid) or old.node_of.get(nid),
             record.tables, record.mentions,
