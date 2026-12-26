@@ -391,6 +391,49 @@ def test_hash_cache_distrusts_a_fresh_write_and_bad_cache(tmp_path):
     assert entry["ast_hash"] == detect_mod._md5_file(p)
 
 
+def test_an_update_hashes_what_it_read_and_no_more(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    files = _manifest_files(root)
+    mpath = str(root / "m.json")
+    save_manifest(files, mpath, kind="ast", root=root)
+    before = json.loads(Path(mpath).read_text(encoding="utf-8"))
+    read, overlooked, new = files["code"][0], files["code"][1], root / "new.py"
+    for path in (read, overlooked, new):
+        Path(path).write_text("v = 'changed'\n", encoding="utf-8")
+    files["code"].append(str(new))
+    real, hashed = detect_mod._md5_file, []
+    monkeypatch.setattr(detect_mod, "_md5_file", lambda p: hashed.append(p.name) or real(p))
+    save_manifest(files, mpath, kind="ast", root=root, changed={read})
+    assert sorted(hashed) == ["f0.py", "new.py"]
+    after = json.loads(Path(mpath).read_text(encoding="utf-8"))
+    assert after["f0.py"]["ast_hash"] != before["f0.py"]["ast_hash"] and set(after) == {*before, "new.py"}
+    # The caller did not name this one: nobody extracted it, so it must still show as changed.
+    assert after["f1.py"] == before["f1.py"]
+    found = detect_mod.detect_incremental(root, mpath, kind="ast")
+    assert [Path(f).name for f in found["new_files"]["code"] if f.endswith(".py")] == ["f1.py"]
+
+
+def test_papers_are_told_from_documents_side_by_side(tmp_path):
+    for i in range(40):
+        (tmp_path / f"d{i}.md").write_text("# Notes\n", encoding="utf-8")
+    (tmp_path / "attention.md").write_text(
+        "# Abstract\n\nWe propose a new method. See [1] and [23].\n"
+        "This work was published in the Journal of AI. ArXiv preprint.\n"
+        "See Equation 3 for details. \\cite{vaswani2017}.\n", encoding="utf-8",
+    )
+    files = detect(tmp_path)["files"]
+    assert [Path(f).name for f in files["paper"]] == ["attention.md"] and len(files["document"]) == 40
+
+
+def test_a_graph_is_read_like_json_with_equal_strings_held_once(tmp_path):
+    graph = {"nodes": [{"id": "a file", "n": i, "in": ["a", {"b": None}]} for i in range(3)], "links": [], "x": 1.5}
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    got = graph_text.read_graph(path)
+    assert got == graph
+    assert len({id(n["id"]) for n in got["nodes"]}) == 1
+
+
 def test_hash_cache_is_bounded_to_current_files(tmp_path):
     root = tmp_path.resolve()
     files = _manifest_files(root, 5)

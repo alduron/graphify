@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
@@ -209,11 +210,22 @@ def _looks_like_paper(path: Path) -> bool:
     """Heuristic: does this text file read like an academic paper?"""
     try:
         # Only scan first 3000 chars for speed
-        text = path.read_text(encoding="utf-8", errors="ignore")[:3000]
+        with path.open(encoding="utf-8", errors="ignore") as f:
+            text = f.read(3000)
         hits = sum(1 for pattern in _PAPER_SIGNALS if pattern.search(text))
         return hits >= _PAPER_SIGNAL_THRESHOLD
     except Exception:
         return False
+
+
+def _papers_among(paths: list[Path]) -> dict[Path, bool]:
+    """``_looks_like_paper`` of every text document. The first open of a new file is slow on Windows, side by
+    side it is not."""
+    documents = [p for p in paths if p.suffix.lower() in DOC_EXTENSIONS]
+    if len(documents) < 32:
+        return {}
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return dict(zip(documents, pool.map(_looks_like_paper, documents)))
 
 
 _ASSET_DIR_MARKERS = {".imageset", ".xcassets", ".appiconset", ".colorset", ".launchimage"}
@@ -400,7 +412,8 @@ def _shebang_file_type(path: Path) -> FileType | None:
     return None
 
 
-def classify_file(path: Path) -> FileType | None:
+def classify_file(path: Path, papers: Mapping[Path, bool] = {}) -> FileType | None:
+    """``papers``: documents already looked at (``_papers_among``)."""
     # Package manifests (apm.yml, pyproject.toml, go.mod, pom.xml) are parsed
     # deterministically, so route them to the AST path (CODE) rather than the LLM
     # document path — otherwise apm.yml (a .yml "document") would be LLM-extracted
@@ -425,7 +438,7 @@ def classify_file(path: Path) -> FileType | None:
         return FileType.IMAGE
     if ext in DOC_EXTENSIONS:
         # Check if it's a converted paper
-        if _looks_like_paper(path):
+        if papers[path] if path in papers else _looks_like_paper(path):
             return FileType.PAPER
         return FileType.DOCUMENT
     if ext in OFFICE_EXTENSIONS:
@@ -1352,6 +1365,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
 
     converted_dir = root / GRAPHIFY_OUT / "converted"
 
+    corpus: list[Path] = []
     for p in all_files:
         # For memory dir files, skip hidden/noise filtering
         in_memory = memory_dir.exists() and str(p).startswith(str(memory_dir))
@@ -1367,7 +1381,11 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         if _is_sensitive(p):
             skipped_sensitive.append(str(p))
             continue
-        ftype = classify_file(p)
+        corpus.append(p)
+
+    papers = _papers_among(corpus)
+    for p in corpus:
+        ftype = classify_file(p, papers)
         if ftype:
             if p.suffix.lower() in GOOGLE_WORKSPACE_EXTENSIONS:
                 if not google_workspace:
@@ -1653,8 +1671,12 @@ def save_manifest(
     *,
     kind: str = "both",
     root: Path | None = None,
+    changed: Collection[str] | None = None,
 ) -> None:
     """Save current file mtimes + content hashes for change detection.
+
+    ``changed``: the files that were read, when not all were. The others keep their entries: hashing them
+    costs a read of the whole project, and one that did change must still show as changed next time.
 
     kind="ast"      — written by `graphify update` (AST-only rebuild). Stamps
                       ast_hash; preserves an existing semantic_hash only when
@@ -1697,6 +1719,8 @@ def save_manifest(
         except OSError:
             continue
 
+    if changed is not None:
+        all_files = [f for f in all_files if f in changed or f not in manifest]
     hashed = _hash_files(all_files, Path(manifest_path).parent / _HASH_CACHE_NAME, root)
 
     for f in all_files:

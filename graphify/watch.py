@@ -624,11 +624,11 @@ def _rebuild_code(
         from graphify.export import to_json, to_html
         from graphify.cache import ParsedAside
         from graphify.incremental import graph_edges, note_sharers, relative_files, update_graph
-        from graphify.graph_text import OldGraph, write_graph
+        from graphify.graph_text import OldGraph, read_graph, write_graph
         from graphify.resolve_state import STATE_KEY, ResolveState
         from graphify.security import check_graph_file_size_cap
 
-        def _save_ast_manifest(files: dict) -> None:
+        def _save_ast_manifest(files: dict, changed: set[str] | None = None) -> None:
             # Manifest keys are always relativized against project_root (the
             # source tree); only the manifest FILE's own location follows
             # out_dir, mirroring the graphify_out/manifest_path split the
@@ -640,7 +640,7 @@ def _rebuild_code(
             from graphify.detect import save_manifest
             kwargs = {"manifest_path": str(out / "manifest.json")} if out_dir is not None else {}
             try:
-                save_manifest(files, kind="ast", root=project_root, **kwargs)
+                save_manifest(files, kind="ast", root=project_root, changed=changed, **kwargs)
             except Exception as exc:
                 print(
                     f"[graphify watch] WARNING: manifest.json was not saved ({type(exc).__name__}: {exc})",
@@ -727,7 +727,7 @@ def _rebuild_code(
         if existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
-                existing_graph_data = json.loads(existing_graph.read_text(encoding="utf-8"))
+                existing_graph_data = read_graph(existing_graph)
                 if not isinstance(existing_graph_data, dict):
                     raise ValueError("not an object")
             except Exception as exc:
@@ -936,7 +936,11 @@ def _rebuild_code(
             resolve_state.save(out, graph_name)
             ParsedAside.forget(ast_cache_root)
 
-            _save_ast_manifest(detected["files"])
+            read = None
+            if update is not None:
+                by_name = relative_files(code_files, watch_root)
+                read = {str(by_name[name]) for name in relative_files(wanted, watch_root) if name in by_name}
+            _save_ast_manifest(detected["files"], read)
 
             # clear stale needs_update flag if present
             flag = out / "needs_update"
