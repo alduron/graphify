@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 # Single source of truth in graphify.paths (#1423); re-exported as _GRAPHIFY_OUT.
@@ -290,47 +291,6 @@ def _resolved_set(paths: list[Path]) -> set[Path]:
     return out
 
 
-_SCALARS = frozenset({str, int, float, bool, type(None)})
-
-
-def _indent2_text(value, depth: int) -> str:
-    """``json.dumps(value, indent=2, ensure_ascii=False)`` for a value that sits at nesting ``depth``
-    (the first line is not indented; later lines carry the depth's indentation already)."""
-    text = json.dumps(value, indent=2, ensure_ascii=False)
-    return text if depth == 0 else text.replace("\n", "\n" + "  " * depth)
-
-
-def _item_text(item) -> str:
-    """One element of a top-level list (depth 2), byte-equal to the indent=2 encoder's output.
-
-    ``json.dumps(..., indent=2)`` runs the pure-Python encoder; a dict whose values are all scalars is
-    encoded in C instead, with the item separator carrying the line break and indentation (a scalar's text
-    never contains a raw newline, so nothing else differs). Anything else takes the slow encoder."""
-    if type(item) is dict and item and _SCALARS.issuperset(map(type, item.values())) and all(
-        type(k) is str for k in item
-    ):
-        body = json.dumps(item, ensure_ascii=False, separators=(",\n      ", ": "))
-        return "    {\n      " + body[1:-1] + "\n    }"
-    return "    " + _indent2_text(item, 2)
-
-
-def _json_text_fast(data: dict) -> str:
-    """Byte-equal to ``_json_text(data)`` (``json.dumps(data, indent=2, ensure_ascii=False) + "\\n"``)
-    for a dict, without running the pure-Python encoder over every node and edge."""
-    if type(data) is not dict or not data:
-        return _json_text(data)
-    parts: list[str] = []
-    for key, value in data.items():
-        if type(key) is not str:
-            return _json_text(data)
-        head = "  " + json.dumps(key, ensure_ascii=False) + ": "
-        if type(value) is list and value:
-            parts.append(head + "[\n" + ",\n".join(_item_text(v) for v in value) + "\n  ]")
-        else:
-            parts.append(head + _indent2_text(value, 1))
-    return "{\n" + ",\n".join(parts) + "\n}\n"
-
-
 def _canonical_equal(existing: dict, candidate: dict) -> bool:
     """``json.dumps(_canonical_graph_for_compare(existing), sort_keys=True) == ...(candidate)``.
 
@@ -463,6 +423,21 @@ def _topology_from_graph(G) -> dict:
     return data
 
 
+def _needed_by_a_full_run(graph: dict, code_files: Collection[str]) -> dict:
+    """``graph`` without what a full run makes anew: of an AST node only what tells whether it was lost, and
+    no edges of ``code_files`` (relative names). The whole of it would lie in memory during the run."""
+    from graphify.incremental import graph_edges
+
+    return {
+        **{k: v for k, v in graph.items() if k not in ("nodes", "edges", "links")},
+        "nodes": [
+            {key: n[key] for key in ("id", "source_file", "_origin") if key in n} if n.get("_origin") == "ast" else n
+            for n in graph.get("nodes", [])
+        ],
+        "links": [e for e in graph_edges(graph) if e.get("source_file") not in code_files],
+    } if graph else {}
+
+
 def _check_shrink(
     force: bool,
     existing_data: dict,
@@ -523,10 +498,6 @@ def _check_shrink(
 
 def _report_for_compare(report_text: str) -> str:
     return re.sub(r"^- Built from commit: `[^`]+`\n?", "", report_text, flags=re.MULTILINE)
-
-
-def _json_text(data: dict) -> str:
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
 def _rebuild_code(
@@ -651,6 +622,10 @@ def _rebuild_code(
         from graphify.analyze import god_nodes, surprising_connections, suggest_questions
         from graphify.report import generate
         from graphify.export import to_json, to_html
+        from graphify.cache import ParsedAside
+        from graphify.incremental import graph_edges, note_sharers, relative_files, update_graph
+        from graphify.graph_text import OldGraph, write_graph
+        from graphify.resolve_state import STATE_KEY, ResolveState
         from graphify.security import check_graph_file_size_cap
 
         def _save_ast_manifest(files: dict) -> None:
@@ -690,9 +665,8 @@ def _rebuild_code(
             print("[graphify watch] No code files found - nothing to rebuild.")
             return False
 
-        # Incremental path: when the caller passed an explicit change list,
-        # extract only changed-and-still-existing files. Deleted paths are
-        # tracked separately so their stale nodes can be evicted below.
+        # Incremental path: the files of an explicit change list that still exist
+        # (``wanted``) and those that are gone (``deleted_paths``).
         deleted_paths: set[str] = set()
         def _add_deleted_source(path: Path) -> None:
             for root in (project_root, watch_root):
@@ -738,9 +712,6 @@ def _rebuild_code(
             if not wanted and not deleted_paths:
                 print("[graphify watch] No tracked code files in change set - skipping rebuild.")
                 return True
-            extract_targets = wanted
-        else:
-            extract_targets = code_files
 
         commit = _git_head()
         # Anchor the AST cache at out_root (== watch_root when out_dir is
@@ -751,73 +722,96 @@ def _rebuild_code(
         # every symbol_key (#1600, see graphify.extract.extract's
         # cache_root/source_root doc).
         ast_cache_root = out_dir.resolve() if out_dir is not None else watch_root
-        result = extract(
-            extract_targets, cache_root=ast_cache_root, source_root=watch_root,
-        ) if extract_targets else {
-            "nodes": [], "edges": [], "hyperedges": [],
-            "input_tokens": 0, "output_tokens": 0,
-        }
+        existing_graph = out / "graph.json"
+        existing_graph_data: dict = {}
+        if existing_graph.exists():
+            try:
+                check_graph_file_size_cap(existing_graph)
+                existing_graph_data = json.loads(existing_graph.read_text(encoding="utf-8"))
+                if not isinstance(existing_graph_data, dict):
+                    raise ValueError("not an object")
+            except Exception as exc:
+                existing_graph_data = {}
+                print(
+                    f"[graphify watch] graph.json is not usable ({type(exc).__name__}: {exc}); building it anew.",
+                    file=sys.stderr,
+                )
+
+        # Resolving some files needs all that was resolved around them: a graph.json written without
+        # clustering (that one drops edges) together with its state. Anything else takes a full run.
+        update = None
+        if changed_paths is not None:
+            state = ResolveState.load(out, existing_graph_data.get(STATE_KEY)) if no_cluster else None
+            if state is not None:
+                update = update_graph(
+                    existing_graph_data, state,
+                    deleted_paths | relative_files(wanted, watch_root).keys(),
+                    relative_files(code_files, watch_root), watch_root, ast_cache_root,
+                )
+            if update is None:
+                print(f"[graphify watch] Resolving all {len(code_files)} files.")
+        # Compared at the end only when this run may find nothing to change; not after a fallback.
+        compare_with_existing = changed_paths is None or update is not None
+        if no_cluster and update is None:
+            existing_graph_data = _needed_by_a_full_run(
+                existing_graph_data, relative_files(code_files, watch_root).keys()
+            )
+        if update is not None:
+            resolve_state = update.state
+            result = {"nodes": update.nodes, "edges": update.edges, "hyperedges": existing_graph_data.get("hyperedges", []),
+                      "input_tokens": 0, "output_tokens": 0}
+        else:
+            resolve_state = ResolveState()
+            result = extract(
+                code_files, cache_root=ast_cache_root, source_root=watch_root, record=resolve_state,
+            )
 
         # Preserve semantic nodes/edges from a previous full run.
         # AST-only rebuild replaces nodes for changed files; everything else is kept.
         # Filter by node ID membership in the new AST output, not by file_type —
         # INFERRED/AMBIGUOUS nodes extracted from code files also carry file_type="code"
         # and would be wrongly dropped by a file_type-based filter.
-        # When the caller supplied changed_paths, also evict preserved nodes whose
-        # source_file matches a path that was changed (re-extracted) or deleted —
-        # otherwise the old nodes for those files would survive forever.
-        existing_graph = out / "graph.json"
-        existing_graph_data: dict = {}
+        # An update has done all this for its own files.
         # ``existing_pristine``: ``existing_graph_data`` still equals graph.json as it sits on disk, and
         # ``preserved_ids`` names the parsed objects carried into the rebuilt graph, so the no-change
         # comparison below can skip re-reading the file and skip the elements both sides share.
-        existing_pristine = False
+        existing_pristine = update is not None
         preserved_ids: set[int] = set()
-        if existing_graph.exists():
+        if existing_graph_data and update is None:
             try:
-                check_graph_file_size_cap(existing_graph)
-                existing = json.loads(existing_graph.read_text(encoding="utf-8"))
-                existing_graph_data = existing
+                existing = existing_graph_data
                 new_ast_ids = {n["id"] for n in result["nodes"]}
-                existing_pristine = _relativize_source_files(existing, project_root) == 0
+                existing_pristine = _relativize_source_files(existing, project_root) == 0 and not no_cluster
                 evict_sources: set[str] = set(deleted_paths)
-                if changed_paths is not None:
-                    for p in extract_targets:
-                        for root in (project_root, watch_root):
-                            evict_sources.add(_nsf(str(p), str(root)) or str(p))
-                else:
-                    # Full re-extraction: reconcile against current code files to
-                    # evict nodes from files deleted since the last run (#1007).
-                    _root_str = str(project_root)
-                    current_sources = {
-                        _nsf(str(p.relative_to(project_root)), _root_str)
-                        for p in code_files
-                        if p.is_relative_to(project_root)
-                    }
-                    for n in existing.get("nodes", []):
-                        sf = n.get("source_file")
-                        if not sf:
-                            continue
-                        if Path(sf).suffix.lower() not in _CODE_EXTENSIONS:
-                            continue
-                        norm = _nsf(sf, _root_str)
-                        if norm not in current_sources:
-                            evict_sources.add(sf)
-                            evict_sources.add(norm)
-                            deleted_paths.add(norm)
+                # Reconcile against current code files to evict nodes from files deleted
+                # since the last run (#1007).
+                _root_str = str(project_root)
+                current_sources = {
+                    _nsf(str(p.relative_to(project_root)), _root_str)
+                    for p in code_files
+                    if p.is_relative_to(project_root)
+                }
+                for n in existing.get("nodes", []):
+                    sf = n.get("source_file")
+                    if not sf:
+                        continue
+                    if Path(sf).suffix.lower() not in _CODE_EXTENSIONS:
+                        continue
+                    norm = _nsf(sf, _root_str)
+                    if norm not in current_sources:
+                        evict_sources.add(sf)
+                        evict_sources.add(norm)
+                        deleted_paths.add(norm)
                 # On a full re-extraction every code file is re-extracted, so
                 # new_ast_ids is the complete current AST set. Any AST-marked node
                 # missing from it is stale and must be dropped even if its source
                 # file still exists (a symbol removed from a surviving file, #1116).
-                # Gate on full_rebuild: in incremental mode an AST node from an
-                # unchanged file is legitimately absent from new_ast_ids. Semantic
-                # nodes lack the "_origin" marker, so they are never dropped here —
-                # only by the deleted-file eviction in evict_sources above.
-                full_rebuild = changed_paths is None
+                # Semantic nodes lack the "_origin" marker, so they are never dropped
+                # here, only by the deleted-file eviction in evict_sources above.
                 preserved_nodes = [
                     n for n in existing.get("nodes", [])
                     if n["id"] not in new_ast_ids
-                    and not (full_rebuild and n.get("_origin") == "ast")
+                    and n.get("_origin") != "ast"
                     and (not evict_sources or n.get("source_file") not in evict_sources)
                 ]
                 all_ids = new_ast_ids | {n["id"] for n in preserved_nodes}
@@ -838,12 +832,12 @@ def _rebuild_code(
                 # re-extracted file (#1402 sourceless stubs / cross-file rewire) are
                 # not over-pruned — only edges the re-extracted file itself produced.
                 edge_evict_sources: set[str] = set(evict_sources)
-                for p in extract_targets:
+                for p in code_files:
                     for _root in (project_root, watch_root):
                         edge_evict_sources.add(_nsf(str(p), str(_root)) or str(p))
                 # Whether an edge is evicted depends on its source_file string only, and a graph has a few
                 # thousand distinct ones on hundreds of thousands of edges: decide each string once.
-                existing_edges = existing.get("links", existing.get("edges", []))
+                existing_edges = graph_edges(existing)
                 evicted_sources: set = set()
                 if edge_evict_sources:
                     for sf in {e.get("source_file") for e in existing_edges}:
@@ -869,32 +863,25 @@ def _rebuild_code(
                     "input_tokens": 0,
                     "output_tokens": 0,
                 }
-            except Exception as exc:
-                if changed_paths is not None:
-                    # Going on would replace the graph of the whole tree with the changed files only.
-                    print(
-                        f"[graphify watch] graph.json cannot be updated in place ({type(exc).__name__}: {exc}); "
-                        "left untouched. Run a full `graphify update`.",
-                        file=sys.stderr,
-                    )
-                    return False
-                # corrupt graph.json - this full rebuild replaces it (AST-only)
+            except Exception:
+                pass  # corrupt graph.json - this full rebuild replaces it (AST-only)
 
         touched_ids: set[int] = set()
-        _relativize_source_files(result, project_root, touched_ids)
+        if update is None:  # an update is relative already
+            _relativize_source_files(result, project_root, touched_ids)
         if existing_pristine and not touched_ids.isdisjoint(preserved_ids):
             existing_pristine = False  # a parsed object was rewritten after parsing: graph.json differs
         # Source files re-extracted this run — their symbol sets may legitimately
         # shrink (a removed function), so the shrink-guard should not block the
         # write when every lost node belongs to one of them (or a deleted file).
         _rebuilt_root = str(project_root)
-        if changed_paths is None:
+        if update is None:
             rebuilt_sources = {
                 _nsf(str(p.relative_to(project_root)), _rebuilt_root)
                 for p in code_files if p.is_relative_to(project_root)
             }
         else:
-            rebuilt_sources = {(_nsf(str(p), _rebuilt_root) or str(p)) for p in extract_targets}
+            rebuilt_sources = update.resolved
         rebuilt_sources |= set(deleted_paths)
         out.mkdir(parents=True, exist_ok=True)
         # Write the user-supplied path rather than the resolved absolute form
@@ -909,14 +896,18 @@ def _rebuild_code(
             # Dedupe parallel edges (the clustered path's DiGraph collapses them implicitly);
             # without it, --no-cluster + repeated `update` accumulate duplicates and edge
             # counts diverge across build modes (#1317).
-            from graphify.build import dedupe_edges as _dedupe_edges, dedupe_nodes as _dedupe_nodes
+            if update is None:
+                from graphify.build import dedupe_edges as _dedupe_edges, dedupe_nodes as _dedupe_nodes
+                note_sharers(resolve_state, result["nodes"], result["edges"])
+                result["nodes"] = _dedupe_nodes(result["nodes"])
+                result["edges"] = _dedupe_edges(result["edges"])
             candidate_graph_data = {
                 **{k: v for k, v in result.items() if k not in ("edges", "nodes")},
-                "nodes": _dedupe_nodes(result.get("nodes", [])),
-                "links": _dedupe_edges(result.get("edges", [])),
+                "nodes": result["nodes"],
+                "links": result["edges"],
             }
             same_graph = False
-            if existing_graph.exists():
+            if compare_with_existing and existing_graph.exists():
                 try:
                     check_graph_file_size_cap(existing_graph)
                     if existing_pristine and existing_graph_data:
@@ -924,18 +915,26 @@ def _rebuild_code(
                         existing_payload = existing_graph_data
                     else:
                         existing_payload = json.loads(existing_graph.read_text(encoding="utf-8"))
-                    same_graph = _canonical_equal(existing_payload, candidate_graph_data)
+                    graph_name = existing_payload.get(STATE_KEY)
+                    same_graph = bool(graph_name) and _canonical_equal(
+                        {k: v for k, v in existing_payload.items() if k != STATE_KEY}, candidate_graph_data
+                    )
                 except Exception:
                     same_graph = False
             if not same_graph:
-                candidate_graph_text = _json_text_fast(candidate_graph_data)
                 if not _check_shrink(
                     force, existing_graph_data, candidate_graph_data,
                     had_explicit_deletions=bool(deleted_paths),
                     rebuilt_sources=rebuilt_sources,
                 ):
                     return False
-                existing_graph.write_text(candidate_graph_text, encoding="utf-8")
+                graph_name = write_graph(
+                    existing_graph, candidate_graph_data,
+                    OldGraph(existing_graph_data, update.new_nodes, update.new_edges)
+                    if update is not None and update.kept_objects else None,
+                )
+            resolve_state.save(out, graph_name)
+            ParsedAside.forget(ast_cache_root)
 
             _save_ast_manifest(detected["files"])
 

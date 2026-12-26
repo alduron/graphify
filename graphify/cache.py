@@ -5,8 +5,10 @@ import atexit
 import functools
 import hashlib
 import json
+import marshal
 import os
 import re
+import shutil
 from pathlib import Path
 
 from graphify.file_state import file_stamp, open_temp_beside
@@ -69,8 +71,6 @@ def _cleanup_stale_ast_entries(ast_base: Path, current_dir: Path) -> None:
     _cleaned_ast_dirs.add(key)
     if not ast_base.is_dir():
         return
-    import shutil
-
     for child in ast_base.iterdir():
         if child == current_dir:
             continue
@@ -119,6 +119,7 @@ _stat_index_dirty: bool = False
 # cache key so an extractor change self-invalidates the cache.
 _EXTRACTOR_MODULES = (
     "extract.py", "ids.py", "ruby_resolution.py", "resolver_registry.py", "spans.py",
+    "named_imports.py", "py_modules.py", "resolve_state.py",
 )
 
 
@@ -443,7 +444,6 @@ def save_cached(path: Path, result: dict, root: Path = Path("."), kind: str = "a
         except PermissionError:
             # Windows: os.replace can fail with WinError 5 if the target is
             # briefly locked. Fall back to copy-then-delete.
-            import shutil
             shutil.copy2(tmp_path, entry)
             os.unlink(tmp_path)
     except Exception:
@@ -456,6 +456,43 @@ def save_cached(path: Path, result: dict, root: Path = Path("."), kind: str = "a
         except OSError:
             pass
         raise
+
+
+class ParsedAside:
+    """Per-file results of a full run that must not be cached for good, because they depend on which other
+    files exist (JS/TS imports). They are kept until the run is done, so that a killed run goes on where it
+    stopped, and only for the very same set of files and settings (``world``)."""
+
+    _NAME = "unfinished-"
+
+    def __init__(self, root: Path, world: str) -> None:
+        self._root = root
+        self._dir = cache_dir(root, "ast").parent.parent / f"{self._NAME}{world}"
+        self.forget(root, keep=self._dir)
+        self._dir.mkdir(parents=True, exist_ok=True)
+
+    def load(self, path: Path) -> dict | None:
+        try:
+            result = marshal.loads((self._dir / file_hash(path, self._root)).read_bytes())
+        except (OSError, ValueError, EOFError, TypeError):
+            return None
+        return result if isinstance(result, dict) else None
+
+    def save(self, path: Path, result: dict) -> None:
+        try:
+            target = self._dir / file_hash(path, self._root)
+            fd, tmp = open_temp_beside(target)
+            with os.fdopen(fd, "wb") as out:
+                out.write(marshal.dumps(result))
+            os.replace(tmp, target)
+        except OSError:
+            pass  # only a killed run would have needed it
+
+    @classmethod
+    def forget(cls, root: Path, keep: Path | None = None) -> None:
+        for folder in cache_dir(root, "ast").parent.parent.glob(cls._NAME + "*"):
+            if folder != keep:
+                shutil.rmtree(folder, ignore_errors=True)
 
 
 def cached_files(root: Path = Path(".")) -> set[str]:

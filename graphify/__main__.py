@@ -3677,6 +3677,10 @@ def main() -> None:
             print(f"Re-extracting {len(changed_paths)} changed file(s) in {watch_path} (no LLM needed)...")
         else:
             print(f"Re-extracting code files in {watch_path} (no LLM needed)...")
+        # This process holds one large graph. With the usual thresholds the cyclic collector walks its
+        # several hundred thousand objects again and again and finds nothing.
+        import gc
+        gc.set_threshold(200_000, 20, 1000)
         # Interactive CLI: block on the per-repo lock rather than skip, so the
         # user sees their explicit `graphify update` complete instead of
         # exiting silently when a hook-driven rebuild happens to be running.
@@ -4635,6 +4639,7 @@ def main() -> None:
         # AST extraction on code files. Empty code list (docs-only corpus) is
         # the issue #698 case — skip cleanly instead of crashing inside extract().
         ast_result: dict = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
+        resolve_state = None  # what the next `update` needs to resolve only the affected files
         if code_files:
             from graphify.extract import extract as _ast_extract
             # Anchor the cache at the output root, not the scanned project:
@@ -4644,6 +4649,9 @@ def main() -> None:
             # never the out dir -- otherwise the id-remap post-pass no-ops and
             # the absolute source path leaks into every symbol_key (#1600).
             ast_kwargs: dict = {"cache_root": out_root, "source_root": target}
+            if no_cluster and not incremental_mode:
+                from graphify.resolve_state import ResolveState
+                resolve_state = ast_kwargs["record"] = ResolveState()
             if cli_max_workers is not None:
                 ast_kwargs["max_workers"] = cli_max_workers
             print(f"[graphify extract] AST extraction on {len(code_files)} code files...")
@@ -4884,6 +4892,9 @@ def main() -> None:
                 stages.total()
                 sys.exit(0)
 
+            if resolve_state is not None:
+                from graphify.incremental import note_sharers
+                note_sharers(resolve_state, ast_result["nodes"], ast_result["edges"])
             merged["nodes"] = _dedupe_nodes(merged["nodes"])
             merged["edges"] = _dedupe_edges(merged["edges"])
             # Backfill source_file from endpoint nodes — this raw path bypasses
@@ -4897,9 +4908,15 @@ def main() -> None:
             _backup(graphify_out)
             if horizon:
                 merged.update(horizon)
-            graph_json_path.write_text(
-                json.dumps(merged, indent=2), encoding="utf-8"
-            )
+            if resolve_state is not None:
+                from graphify.graph_text import write_graph
+                from graphify.cache import ParsedAside
+                resolve_state.save(graphify_out, write_graph(graph_json_path, merged))
+                ParsedAside.forget(out_root)
+            else:
+                graph_json_path.write_text(
+                    json.dumps(merged, indent=2), encoding="utf-8"
+                )
             stages.mark("write")
             cost = _estimate_cost(
                 backend, merged["input_tokens"], merged["output_tokens"]

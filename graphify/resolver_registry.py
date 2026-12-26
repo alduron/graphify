@@ -33,11 +33,16 @@ class LanguageResolver:
     mutates ``all_nodes`` / ``all_edges`` in place, matching the existing
     member-call resolvers. ``suffixes`` gates activation: the pass runs only when
     the corpus contains at least one file with one of these extensions.
+
+    ``takes_run``: ``resolve`` takes a fourth argument, the ``ResolverRun``, and notes in it what it reads
+    of other files. An update then resolves only the files that need it. A resolver without it is safe too:
+    all files of its language family are resolved again when one of them changes.
     """
 
     name: str
     suffixes: frozenset
     resolve: Callable
+    takes_run: bool = False
 
 
 # Module-level registry, populated by callers via register(). Ordered: resolvers
@@ -63,6 +68,7 @@ def run_language_resolvers(
     all_edges: list[dict],
     *,
     resolvers: Sequence[LanguageResolver] | None = None,
+    run: object = None,
 ) -> None:
     """Run every resolver whose suffix appears in ``paths``.
 
@@ -80,6 +86,6 @@ def run_language_resolvers(
         if not (resolver.suffixes & suffixes_present):
             continue
         try:
-            resolver.resolve(per_file, all_nodes, all_edges)
+            resolver.resolve(per_file, all_nodes, all_edges, *((run,) if resolver.takes_run else ()))
         except Exception as exc:
             _LOG.warning("%s resolution failed, skipping: %s", resolver.name, exc)
