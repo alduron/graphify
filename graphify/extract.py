@@ -11548,7 +11548,7 @@ def _resolve_python_member_calls(
     # A class with N methods produced N entries; collapse to a unique set.
     for k in list(class_def_nids):
         class_def_nids[k] = sorted(set(class_def_nids[k]))
-    class_def_nids = Index(class_def_nids, run.reads, "class", family_of(".py"))
+    class_def_nids = Index(class_def_nids, run.reads, "class", ".py")
     method_index = Index(method_index, run.reads, "method")
 
     def resolve_class(name: str | None) -> str | None:

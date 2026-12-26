@@ -36,8 +36,12 @@ def _full(root, cache):
 
 
 def _content(graph):
+    # `Lab` and `lab`, only mentioned, are one node; which file's spelling it has depends on the order.
     return (
-        {(n["id"], n.get("label"), n.get("source_file")) for n in graph["nodes"]},
+        {
+            (n["id"], n["label"] if n.get("source_file") else n["label"].lower(), n.get("source_file"))
+            for n in graph["nodes"]
+        },
         {(e["source"], e["target"], e["relation"], e.get("confidence")) for e in graph["links"]},
     )
 
@@ -284,6 +288,74 @@ def test_random_edits_equal_a_full_run_after_every_step(tmp_path, seed):
         got = p.update(*changed)
         resolved += len(got) if got is not None else len(files)
     assert resolved < 10 * len(_files(p.root)), "an update resolves only what it has to"
+
+
+@pytest.mark.parametrize("suffix", [".py", ".ts"])
+@pytest.mark.parametrize("seed", range(12))
+def test_random_edits_of_files_that_share_their_names(tmp_path, seed, suffix):
+    """Few names, so that most are defined, mentioned and imported in several files, and the count of each goes
+    up and down through none, one and two."""
+    rng = random.Random(seed)
+    classes, functions, methods = ["Lab", "Unit", "lab", "Path"], ["load", "keep", "lab", "git"], ["run", "keep", "load"]
+    modules = [f"m{i}" for i in range(9)]
+
+    def text(own):
+        out = []
+        for _ in range(rng.randrange(3)):
+            other, name = rng.choice(modules), rng.choice(classes + functions)
+            if suffix == ".py":
+                out.append(rng.choice([f"from {other} import {name}", f"import {other}", f"from outside import {name}"]))
+            else:
+                out.append(f"import {{ {name} }} from {rng.choice([f'./{other}', 'outside'])!r};")
+        for _ in range(rng.randrange(4)):
+            cls, base, fn, method, arg = (rng.choice(x) for x in (classes, classes, functions, methods, classes))
+            used = rng.choice(functions + classes)
+            if suffix == ".py":
+                out.append(rng.choice([
+                    f"class {cls}({base}):\n    def {method}(self):\n        {used}()\n        return self.{fn}()\n",
+                    f"class {cls}:\n    def {method}(self, x: {arg}):\n        return x.{rng.choice(methods)}()\n",
+                    f"def {fn}(x: {arg}) -> {cls}:\n    y = {used}()\n    y.{method}()\n    return x.{rng.choice(methods)}()\n",
+                ]))
+            else:
+                out.append(rng.choice([
+                    f"export class {cls} extends {base} {{ {method}() {{ {used}(); return this.{fn}(); }} }}",
+                    f"export function {fn}(x: {arg}): {cls} {{ {used}(); return x.{method}(); }}",
+                ]))
+        return "\n".join(out) + "\n"
+
+    p = _Project(tmp_path, {f"{m}{suffix}": text(m) for m in modules[:6]})
+    for _ in range(12):
+        name = f"{rng.choice(modules)}{suffix}"
+        if (p.root / name).exists() and rng.random() < 0.2:
+            (p.root / name).unlink()
+        else:
+            _edit(p, name, text(name), "w")
+        p.update(name)
+
+
+def test_one_more_of_a_common_name_does_not_reach_its_users(tmp_path):
+    p = _Project(tmp_path, {
+        "a.py": "def project():\n    raise RuntimeError\n",
+        "b.py": "def project():\n    raise RuntimeError\n",
+        "imports.py": "from c import project\n\n\ndef one():\n    return project()\n",
+        "calls.py": "def two():\n    project()\n    raise RuntimeError\n",
+        "c.py": "x = 1\n",
+    })
+    _edit(p, "c.py", "\n\ndef project():\n    raise RuntimeError\n")
+    assert p.update("c.py") == {"c.py", "imports.py"}
+    assert ("imports_one", "c_project") in p.edges("calls")
+
+
+def test_a_second_class_reaches_the_files_that_use_the_first(tmp_path):
+    p = _Project(tmp_path, {
+        "a.py": "class Lab:\n    def close(self):\n        return 1\n",
+        "b.py": "from a import Lab\n\n\ndef lab():\n    return 1\n\n\ndef use(lab: Lab):\n    return lab.close()\n",
+        "c.py": "x = 1\n",
+        **{f"d{i}.py": "def lab():\n    return 1\n" for i in range(2)},  # a common name otherwise
+    })
+    assert ("b_use", "a_lab_close") in p.edges("calls")
+    _edit(p, "c.py", "\n\nclass Lab:\n    def close(self):\n        return 2\n")
+    p.update("c.py")
 
 
 # --- the update command and its state ----------------------------------------------------------

@@ -25,6 +25,17 @@ class OldGraph:
     new_edges: int
 
 
+def read_graph(path: Path):
+    """graph.json parsed, equal strings held once: file names, ids and relations repeat on every edge, which
+    is half of what the parsed graph would take."""
+    seen: dict[str, str] = {}
+
+    def shared(pairs: list[tuple[str, object]]) -> dict:
+        return {key: seen.setdefault(value, value) if type(value) is str else value for key, value in pairs}
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=shared)
+
+
 def _indent2_text(value, depth: int) -> str:
     """``json.dumps(value, indent=2, ensure_ascii=False)`` for a value that sits at nesting ``depth``
     (the first line is not indented; later lines carry the depth's indentation already)."""

@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import os
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from graphify.build import dedupe_edges, dedupe_nodes
-from graphify.extract import Surroundings, extract, included_header, salted_ids
+from graphify.extract import (
+    Surroundings, _file_node_id, _is_type_like_definition, extract, included_header, salted_ids,
+)
 from graphify.ids import make_id
-from graphify.resolve_state import ResolveState, family_of, offers
+from graphify.resolve_state import ResolveState, bare_label, entry, family_of, name_key, offers
 
 #: Relations the resolvers follow through files that are not resolved again.
 _STRUCTURE = frozenset({"contains", "method", "inherits"})
@@ -79,13 +82,89 @@ def update_graph(
             now, result["nodes"], result["edges"], lambda nid: node_of.get(nid) or old.node_of.get(nid),
             record.tables, record.mentions,
         )
-        entries = {number for number, _ in before ^ after}
-        affected = {file for file, read in state.reads.items() if not entries.isdisjoint(read)}
+        entries, ambiguous = _that_matter(before ^ after, old, result["nodes"], todo, files)
+        affected = {
+            file for file, read in state.reads.items()
+            if not entries.isdisjoint(read) or (
+                not ambiguous.keys().isdisjoint(read)
+                and any(not old.imported_by(file).isdisjoint(ambiguous[number]) for number in ambiguous.keys() & read)
+            )
+        }
         affected |= old.affected_by_ids(todo, _id_owners(result["nodes"], record))
         affected = (affected & files.keys()) - todo
         if not affected:
             return _merged(old, result, record, changed, todo, files)
         todo |= affected
+
+
+def _that_matter(
+    changes: set[tuple[int, str]], old: _Before, new_nodes: list[dict], todo: set[str], files: dict[str, Path]
+) -> tuple[set[int], dict[int, set[str]]]:
+    """The changed entries whose readers may resolve differently now. Common names change with most edits and
+    say nothing: a name that several other files define stays ambiguous, one that another file mentions stays
+    mentioned.
+
+    Second result: names that were and stay ambiguous, with what changed about them (symbols and their
+    files). A call of one resolves only through an import, so only the files that import those are affected."""
+    names: Counter[tuple[str, str]] = Counter()
+    types: Counter[tuple[str, str]] = Counter()
+    touched = list(new_nodes)
+    for n in old.nodes:
+        file = n.get("source_file")
+        if not file:
+            continue
+        if file in todo:
+            touched.append(n)
+            continue
+        family, bare = family_of(file), bare_label(n.get("label", "")).lower()
+        if bare and n.get("file_type") != "rationale":
+            names[family, bare] += 1
+        if _is_type_like_definition(n):
+            types[family, name_key(n.get("label", ""))] += 1
+
+    crowded: set[int] = set()
+    type_entries: dict[int, bool] = {}
+    file_of: dict[str, str] = {}
+    for n in touched:
+        file = n.get("source_file")
+        if not file:
+            continue
+        family, label = family_of(file), n.get("label", "")
+        file_of[str(n.get("id"))] = file
+        if names[family, bare_label(label).lower()] > 1:
+            crowded.add(entry("name", family, bare_label(label).lower()))
+        if family in (".py", "js"):  # there a type counts only when it is the only one of its name
+            type_entries[entry("type", family, name_key(label))] = types[family, name_key(label)] > 1
+    still_mentioned = {
+        (entry("name", family, bare_label(old.node_of[nid].get("label", "")).lower()), nid)
+        for nid, mentioning in old.state.mentions.items() if nid in old.node_of
+        for family in {family_of(f) for f in mentioning if f in files and f not in todo}
+    }
+
+    mentions = Counter(number for number, _ in still_mentioned)
+
+    entries: set[int] = set()
+    ambiguous: dict[int, set[str]] = {}
+    for number, value in changes:
+        if number in type_entries and value.count(" ") > 2:  # else another entry that shares the number
+            _nid, _contained, file_type, label = value.split(" ", 3)
+            if type_entries[number] or not _is_type_like_definition(
+                {"file_type": file_type, "label": label}
+            ):
+                continue
+        elif " " in value and mentions[number]:
+            nid = value.rpartition(" ")[2]
+            if (number, nid) in still_mentioned:
+                continue
+            if mentions[number] > 1:
+                ambiguous.setdefault(number, set()).add(nid)
+                continue
+        elif number in crowded and value in file_of:
+            file = file_of[value]
+            ambiguous.setdefault(number, set()).update((value, file, _file_node_id(Path(file))))
+            continue
+        entries.add(number)
+    return entries, ambiguous
 
 
 def graph_edges(graph: dict) -> list[dict]:
@@ -129,6 +208,18 @@ class _Before:
         self.state = state
         self.node_of = {str(n.get("id")): n for n in nodes}
         self._owners = _id_owners(nodes, state)
+        self._imports: dict[str, set[str]] = {}
+
+    def imported_by(self, file: str) -> set[str]:
+        """The ids ``file`` imports, and the files they are of."""
+        if not self._imports:
+            for e in self.edges:
+                if e.get("relation") in ("imports", "imports_from"):
+                    target = str(e.get("target"))
+                    self._imports.setdefault(str(e.get("source_file")), set()).update(
+                        (target, str(self.node_of.get(target, {}).get("source_file")))
+                    )
+        return self._imports.get(file, set())
 
     def around(self, todo: set[str], files: dict[str, Path]) -> Surroundings:
         """The part of the graph that ``todo`` is resolved against."""
